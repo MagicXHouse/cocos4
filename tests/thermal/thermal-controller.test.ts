@@ -506,7 +506,7 @@ describe('ThermalController', () => {
         c.disable();
     });
 
-    test('setAutoPolicy({ spikeCapFactor: 2 }) 覆盖 config 并立即刷新采样器', () => {
+    test('setAutoPolicy({ spikeCapFactor: 2 }) 运行期不生效（构建期参数）', () => {
         const sampler = makeSampler(20);
         const c = new ThermalController(
             { warmupSeconds: 0, spikeCapFactor: 5 }, sampler, makeStrategy(), makeFrameRateAction(),
@@ -515,8 +515,9 @@ describe('ThermalController', () => {
         c.enable();
         sampler.setFrameTimeCapMs.mockClear();
         c.setAutoPolicy({ spikeCapFactor: 2 });
-        const target = 1000 / Math.max(1, Number(game.frameRate) || 60);
-        expect(sampler.setFrameTimeCapMs).toHaveBeenCalledWith(target * 2);
+        // 采样器上限仍按首次 enable 的 5 倍，运行期改既不写 config 也不刷新 cap
+        expect(sampler.setFrameTimeCapMs).not.toHaveBeenCalled();
+        expect((c as any)._config.spikeCapFactor).toBe(5);
         c.disable();
     });
 
@@ -646,7 +647,7 @@ describe('按杠杆隔离（A/B 实验用）', () => {
         c.disable();
     });
 
-    test('setAutoPolicy({ spikeCapFactor: 2 }) 覆盖 config 并立即刷新采样器', () => {
+    test('setAutoPolicy({ spikeCapFactor: 2 }) 运行期不生效（构建期参数）', () => {
         const s = sampler();
         const c = new ThermalController(
             { warmupSeconds: 0, spikeCapFactor: 5 }, s, strategy(), makeLever([60, 30]),
@@ -656,8 +657,9 @@ describe('按杠杆隔离（A/B 实验用）', () => {
         s.setFrameTimeCapMs.mockClear();
 
         c.setAutoPolicy({ spikeCapFactor: 2 });
-        const target = 1000 / Math.max(1, Number(game.frameRate) || 60);
-        expect(s.setFrameTimeCapMs).toHaveBeenCalledWith(target * 2);
+        // 采样器上限仍按首次 enable 的 5 倍，运行期改既不写 config 也不刷新 cap
+        expect(s.setFrameTimeCapMs).not.toHaveBeenCalled();
+        expect((c as any)._config.spikeCapFactor).toBe(5);
         c.disable();
     });
 

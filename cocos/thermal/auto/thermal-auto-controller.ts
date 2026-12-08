@@ -236,14 +236,12 @@ export class ThermalAutoController extends ThermalController implements ThermalE
             this._config.warmupSeconds = clamped.warmupSeconds;
         }
         if (clamped.windowSeconds !== undefined) {
-            // 滑动窗口长度只能影响后续 resume() 的对齐（采样器窗口在构造时固定）。
+            // 滑动窗口长度只能影响后续 resume() 的对齐（采样器窗口在构造时固定），运行期改不生效。
             this._config.windowSeconds = clamped.windowSeconds;
         }
-        if (clamped.spikeCapFactor !== undefined) {
-            this._config.spikeCapFactor = clamped.spikeCapFactor;
-            // 立即按新倍数刷新采样器上限，不必等下一次降档。
-            this._syncFrameTimeCap(1000 / Math.max(1, this._readCurrentFps()));
-        }
+        // spikeCapFactor 与 windowSeconds 同属构建期参数：采样器的单帧钳制上限在构造时确定，
+        // 运行期改没有可靠的人工验证手段（真机看不到单帧样本），也容易让 UI 与引擎口径不一致。
+        // 所以这里完全不写回 config，只在首次 enable 生效。
         if (clamped.enableAutoUpgrade !== undefined) {
             this.setAutoUpgradeEnabled(clamped.enableAutoUpgrade);
         }

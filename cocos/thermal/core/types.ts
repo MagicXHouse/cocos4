@@ -113,7 +113,16 @@ export interface ThermalLadderOptions {
 export interface ThermalAutoPolicy {
     /** @en Downgrade trigger threshold in percent. Default 10, range 1~100. @zh 降档触发阈值（百分比），默认 10，范围 1~100。 */
     triggerPercent?: number;
-    /** @en Spike cap factor applied to the frame-time budget. Default 3, range 1~10. @zh 单帧钳制倍数（相对帧时间预算），默认 3，范围 1~10。 */
+    /**
+     * @en Spike cap factor applied to the frame-time budget. Default 3, range 1~10.
+     * Construction-time only: the sampler fixes its cap when the controller is built, and
+     * `setAutoPolicy({ spikeCapFactor })` is ignored at runtime (same contract as `windowSeconds`) —
+     * a per-frame cap cannot be verified by hand on device, and letting the UI and the engine keep
+     * different values only makes the panel lie.
+     * @zh 单帧钳制倍数（相对帧时间预算），默认 3，范围 1~10。构建期参数：采样器的钳制上限在控制器
+     * 构造时确定，运行期 `setAutoPolicy({ spikeCapFactor })` 不生效（与 `windowSeconds` 同一契约）——
+     * 单帧样本真机上没法人工验证，让 UI 和引擎各留一份值只会让面板说谎。
+     */
     spikeCapFactor?: number;
     /** @en Minimum interval between two automatic actions, in seconds. Default 10, range 0~60. @zh 两次自动动作之间的最小间隔（秒），默认 10，范围 0~60。 */
     cooldownSeconds?: number;
