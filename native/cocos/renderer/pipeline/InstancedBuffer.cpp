@@ -27,6 +27,7 @@
 #include "Define.h"
 #include "InstancedBuffer.h"
 #include "base/StringUtil.h"
+#include "render-baseline/BaselineRecorder.h"
 #include "gfx-base/GFXBuffer.h"
 #include "gfx-base/GFXCommandBuffer.h"
 #include "gfx-base/GFXDescriptorSet.h"
@@ -197,6 +198,7 @@ void InstancedBuffer::createInstance(const ccstd::string &key,
 }
 
 void InstancedBuffer::uploadBuffers(gfx::CommandBuffer *cmdBuff) const {
+    const uint64_t tBaseline = render::baseline::timeStart();
     for (const auto &instance : _instances) {
         if (!instance.drawInfo.instanceCount) continue;
 
@@ -210,8 +212,10 @@ void InstancedBuffer::uploadBuffers(gfx::CommandBuffer *cmdBuff) const {
         CC_ASSERT(validSize <= instance.vb->getSize());
         CC_ASSERT(validSize <= dataCapacity);
         cmdBuff->updateBuffer(instance.vb, instance.data, validSize);
+        render::baseline::recordUpload(validSize);
         instance.ia->setInstanceCount(instance.drawInfo.instanceCount);
     }
+    render::baseline::timeEnd(render::baseline::Timer::Upload, tBaseline);
 }
 
 void InstancedBuffer::clear() {

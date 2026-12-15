@@ -15,6 +15,10 @@ import { SceneFlags } from './types';
 import { RenderQueue, RenderQueueQuery, instancePool } from './web-pipeline-types';
 import { getUniformBlockSize } from './layout-graph-utils';
 import { WebProgramLibrary } from './web-program-library';
+import {
+    BaselineTimer, baselineAfterCulling, baselineRecordQuery, baselineRequestQuery,
+    baselineTimeEnd, baselineTimeStart,
+} from '../../render-baseline';
 
 class CullingPools {
     frustumCullingKeyRecycle = new RecyclePool(() => new FrustumCullingKey(), 8);
@@ -335,10 +339,21 @@ export class SceneCulling {
         this.layoutGraph = lg;
         this.renderGraph = rg;
         pSceneData = pplSceneData;
+        const tBaseline = baselineTimeStart(BaselineTimer.CullTotal);
+        const tCollect = baselineTimeStart(BaselineTimer.CullCollect);
         this.collectCullingQueries(rg);
+        baselineTimeEnd(BaselineTimer.CullCollect, tCollect);
+        const tFrustum = baselineTimeStart(BaselineTimer.CullFrustum);
         this.batchFrustumCulling(pplSceneData);
+        baselineTimeEnd(BaselineTimer.CullFrustum, tFrustum);
+        const tLight = baselineTimeStart(BaselineTimer.CullLight);
         this.batchLightBoundsCulling();
+        baselineTimeEnd(BaselineTimer.CullLight, tLight);
+        const tFill = baselineTimeStart(BaselineTimer.QueueFill);
         this.fillRenderQueues();
+        baselineTimeEnd(BaselineTimer.QueueFill, tFill);
+        baselineAfterCulling(this);
+        baselineTimeEnd(BaselineTimer.CullTotal, tBaseline);
     }
 
     private getOrCreateLightBoundsCulling (sceneData: SceneData, frustumCullingID: FrustumCullingID): LightBoundsCullingID {
@@ -459,6 +474,7 @@ export class SceneCulling {
                 continue;
             }
             const frustumCulledResultID = this.getOrCreateFrustumCulling(v);
+            baselineRequestQuery(frustumCulledResultID);
             const lightBoundsCullingID = this.getOrCreateLightBoundsCulling(sceneData, frustumCulledResultID);
 
             // Get render queue phaseLayoutID
@@ -554,6 +570,7 @@ export class SceneCulling {
                 } else {
                     sceneCulling(scene, camera!, camera!.frustum, castShadow, null, models);
                 }
+                baselineRecordQuery(frustomCulledResultID, models, scene.models.length, cullingKey);
             }
         }
     }

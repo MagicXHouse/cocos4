@@ -67,3 +67,11 @@
 #ifndef CC_USE_PROFILER
     #define CC_USE_PROFILER 0
 #endif
+
+/**
+ * S1 render baseline recorder (native side), independent module, default OFF.
+ * See native/cocos/render-baseline/BaselineRecorder.h. When 0 all hooks are inline no-ops.
+ */
+#ifndef CC_USE_RENDER_BASELINE
+    #define CC_USE_RENDER_BASELINE 0
+#endif

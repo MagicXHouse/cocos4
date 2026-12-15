@@ -33,6 +33,7 @@
 #include "gi/light-probe/LightProbe.h"
 #include "gi/light-probe/SH.h"
 #include "profiler/Profiler.h"
+#include "render-baseline/BaselineRecorder.h"
 #include "renderer/pipeline/Define.h"
 #include "renderer/pipeline/InstancedBuffer.h"
 #include "renderer/pipeline/PipelineSceneData.h"
@@ -113,16 +114,20 @@ void Model::destroy() {
 
 void Model::updateTransform(uint32_t stamp) {
     CC_PROFILE(ModelUpdateTransform);
+    const uint64_t tBaseline = render::baseline::timeStart();
+    render::baseline::count(render::baseline::Counter::TransformChecks, 1.0);
     if (isModelImplementedInJS()) {
         if (!_isCalledFromJS) {
             emit<UpdateTransform>(stamp);
             _isCalledFromJS = false;
+            render::baseline::timeEnd(render::baseline::Timer::Transform, tBaseline);
             return;
         }
     }
 
     Node *node = _transform;
     if (node->getChangedFlags() || node->isTransformDirty()) {
+        render::baseline::count(render::baseline::Counter::TransformHits, 1.0);
         node->updateWorldTransform();
         _localDataUpdated = true;
         if (_modelBounds != nullptr && _modelBounds->isValid() && _worldBounds != nullptr) {
@@ -130,6 +135,7 @@ void Model::updateTransform(uint32_t stamp) {
             _worldBoundsDirty = true;
         }
     }
+    render::baseline::timeEnd(render::baseline::Timer::Transform, tBaseline);
 }
 
 void Model::updateWorldBound() {
@@ -163,10 +169,12 @@ void Model::updateWorldBoundsForJSBakedSkinningModel(geometry::AABB *aabb) {
 
 void Model::updateUBOs(uint32_t stamp) {
     CC_PROFILE(ModelUpdateUBOs);
+    const uint64_t tBaseline = render::baseline::timeStart();
     if (isModelImplementedInJS()) {
         if (!_isCalledFromJS) {
             emit<UpdateUBO>(stamp);
             _isCalledFromJS = false;
+            render::baseline::timeEnd(render::baseline::Timer::Ubo, tBaseline);
             return;
         }
     }
@@ -183,8 +191,10 @@ void Model::updateUBOs(uint32_t stamp) {
     const auto forceUpdateUBO = shadowInfo->isEnabled() && shadowInfo->getType() == ShadowType::PLANAR;
 
     if (!_localDataUpdated) {
+        render::baseline::timeEnd(render::baseline::Timer::Ubo, tBaseline);
         return;
     }
+    render::baseline::count(render::baseline::Counter::UboHits, 1.0);
     _localDataUpdated = false;
     getTransform()->updateWorldTransform();
     const auto &worldMatrix = getTransform()->getWorldMatrix();
@@ -247,6 +257,7 @@ void Model::updateUBOs(uint32_t stamp) {
             updateWorldBoundUBOs();
         }
     }
+    render::baseline::timeEnd(render::baseline::Timer::Ubo, tBaseline);
 }
 
 void Model::updateOctree() {

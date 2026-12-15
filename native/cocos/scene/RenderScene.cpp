@@ -32,6 +32,7 @@
 #include "core/Root.h"
 #include "core/scene-graph/Node.h"
 #include "profiler/Profiler.h"
+#include "render-baseline/BaselineRecorder.h"
 #include "renderer/pipeline/PipelineSceneData.h"
 #include "renderer/pipeline/custom/RenderInterfaceTypes.h"
 #include "scene/Camera.h"
@@ -162,6 +163,8 @@ void RenderScene::setMainLight(DirectionalLight *dl) {
 
 void RenderScene::update(uint32_t stamp) {
     CC_PROFILE(RenderSceneUpdate);
+    const uint64_t tBaseline = render::baseline::timeStart();
+    const uint64_t tLights = render::baseline::timeStart();
 
     if (_mainLight) {
         _mainLight->update();
@@ -178,8 +181,11 @@ void RenderScene::update(uint32_t stamp) {
     for (const auto &light : _rangedDirLights) {
         light->update();
     }
+    render::baseline::timeEnd(render::baseline::Timer::Lights, tLights);
+    render::baseline::count(render::baseline::Counter::Models, static_cast<double>(_models.size()));
     for (const auto &model : _models) {
         if (model->isEnabled()) {
+            render::baseline::count(render::baseline::Counter::ModelsEnabled, 1.0);
             model->updateTransform(stamp);
             model->updateUBOs(stamp);
             model->updateOctree();
@@ -190,7 +196,10 @@ void RenderScene::update(uint32_t stamp) {
     CC_PROFILE_OBJECT_UPDATE(Cameras, _cameras.size());
     CC_PROFILE_OBJECT_UPDATE(DrawBatch2D, _batches.size());
 
+    const uint64_t tLod = render::baseline::timeStart();
     _lodStateCache->updateLodState();
+    render::baseline::timeEnd(render::baseline::Timer::Lod, tLod);
+    render::baseline::timeEnd(render::baseline::Timer::SceneUpdate, tBaseline);
 }
 
 void RenderScene::destroy() {
@@ -343,6 +352,7 @@ void RenderScene::removeRangedDirLights() {
 void RenderScene::addModel(Model *model) {
     model->attachToScene(this);
     _models.emplace_back(model);
+    render::baseline::count(render::baseline::Counter::Registrations, 1.0);
     if (_octree && _octree->isEnabled()) {
         _octree->insert(model);
     }
@@ -357,12 +367,14 @@ void RenderScene::removeModel(Model *model) {
         _lodStateCache->removeModel(model);
         model->detachFromScene();
         _models.erase(iter);
+        render::baseline::count(render::baseline::Counter::Removals, 1.0);
     } else {
         CC_LOG_WARNING("Try to remove invalid model.");
     }
 }
 
 void RenderScene::removeModels() {
+    render::baseline::count(render::baseline::Counter::Removals, static_cast<double>(_models.size()));
     for (const auto &model : _models) {
         if (_octree && _octree->isEnabled()) {
             _octree->remove(model);

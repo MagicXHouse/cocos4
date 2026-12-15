@@ -36,6 +36,7 @@
 #endif
 #include "engine/EngineEvents.h"
 #include "profiler/Profiler.h"
+#include "render-baseline/BaselineRecorder.h"
 #include "renderer/gfx-base/GFXDevice.h"
 #include "renderer/gfx-base/GFXSwapchain.h"
 #include "renderer/pipeline/Define.h"
@@ -451,6 +452,7 @@ void Root::frameMoveEnd() {
 }
 
 void Root::frameMove(float deltaTime, int32_t totalFrames) { // NOLINT
+    render::baseline::beginFrame(static_cast<uint32_t>(totalFrames));
     CCObject::deferredDestroy();
 
     _frameTime = deltaTime;
@@ -471,6 +473,7 @@ void Root::frameMove(float deltaTime, int32_t totalFrames) { // NOLINT
         frameMoveProcess(true, totalFrames);
         frameMoveEnd();
     }
+    render::baseline::endFrame();
 }
 
 scene::RenderWindow *Root::createWindow(scene::IRenderWindowInfo &info) {

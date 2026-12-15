@@ -32,6 +32,9 @@ import { BufferUsageBit, MemoryUsageBit, Device, InputAssembler, InputAssemblerI
     Attribute, Buffer, BufferInfo, CommandBuffer, Shader, DescriptorSet  } from '../gfx';
 import type { Texture } from '../gfx';
 import { RecyclePool } from '../core/memop';
+import {
+    BaselineTimer, baselineRecordUpload, baselineTimeEnd, baselineTimeStart,
+} from '../render-baseline';
 
 export function instancingCompareFn (l: InstancedBuffer, r: InstancedBuffer): number {
     const ls = l.sortRender;
@@ -231,12 +234,15 @@ export class InstancedBuffer {
     }
 
     public uploadBuffers (cmdBuff: CommandBuffer): void {
+        const tBaseline = baselineTimeStart(BaselineTimer.Upload);
         for (let i = 0; i < this.instances.length; ++i) {
             const instance = this.instances[i];
             if (!instance.count) { continue; }
             instance.ia.instanceCount = instance.count;
             cmdBuff.updateBuffer(instance.vb, instance.data.buffer as ArrayBuffer, instance.count * instance.stride);
+            baselineRecordUpload(instance.count * instance.stride);
         }
+        baselineTimeEnd(BaselineTimer.Upload, tBaseline);
     }
 
     public clear (): void {

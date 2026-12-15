@@ -33,6 +33,9 @@ import { RangedDirectionalLight } from '../scene/ranged-directional-light';
 import { TransformBit } from '../../scene-graph/node-enum';
 import { DrawBatch2D } from '../../2d/renderer/draw-batch';
 import { LODGroup } from '../scene/lod-group';
+import {
+    BaselineCounter, BaselineTimer, baselineCount, baselineTimeEnd, baselineTimeStart,
+} from '../../render-baseline';
 
 export interface IRenderSceneInfo {
     name: string;
@@ -197,6 +200,8 @@ export class RenderScene {
      * @returns void
      */
     public update (stamp: number): void {
+        const tBaseline = baselineTimeStart(BaselineTimer.SceneUpdate);
+        const tLights = baselineTimeStart(BaselineTimer.Lights);
         const mainLight = this._mainLight;
         if (mainLight) {
             mainLight.update();
@@ -226,16 +231,22 @@ export class RenderScene {
             light.update();
         }
 
+        baselineTimeEnd(BaselineTimer.Lights, tLights);
         const models = this._models;
+        baselineCount(BaselineCounter.Models, models.length);
         for (let i = 0; i < models.length; i++) {
             const model = models[i];
 
             if (model.enabled) {
+                baselineCount(BaselineCounter.ModelsEnabled, 1);
                 model.updateTransform(stamp);
                 model.updateUBOs(stamp);
             }
         }
+        const tLod = baselineTimeStart(BaselineTimer.Lod);
         this._lodStateCache.updateLodState();
+        baselineTimeEnd(BaselineTimer.Lod, tLod);
+        baselineTimeEnd(BaselineTimer.SceneUpdate, tBaseline);
     }
 
     /**
@@ -501,6 +512,7 @@ export class RenderScene {
     public addModel (m: Model): void {
         m.attachToScene(this);
         this._models.push(m);
+        baselineCount(BaselineCounter.Registrations, 1);
     }
 
     /**
@@ -514,6 +526,7 @@ export class RenderScene {
                 this._lodStateCache.removeModel(model);
                 model.detachFromScene();
                 this._models.splice(i, 1);
+                baselineCount(BaselineCounter.Removals, 1);
 
                 return;
             }
@@ -525,6 +538,7 @@ export class RenderScene {
      * @zh 删除所有模型。
      */
     public removeModels (): void {
+        baselineCount(BaselineCounter.Removals, this._models.length);
         this._models.forEach((m) => {
             this._lodStateCache.removeModel(m);
             m.detachFromScene();

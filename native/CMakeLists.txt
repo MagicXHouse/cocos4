@@ -1461,6 +1461,8 @@ cocos_source_files(
                  cocos/renderer/pipeline/GlobalDescriptorSetManager.cpp
                  cocos/renderer/pipeline/InstancedBuffer.cpp
                  cocos/renderer/pipeline/InstancedBuffer.h
+                 cocos/render-baseline/BaselineRecorder.h
+                 cocos/render-baseline/BaselineRecorder.cpp
                  cocos/renderer/pipeline/PipelineStateManager.cpp
                  cocos/renderer/pipeline/PipelineStateManager.h
                  cocos/renderer/pipeline/RenderAdditiveLightQueue.cpp

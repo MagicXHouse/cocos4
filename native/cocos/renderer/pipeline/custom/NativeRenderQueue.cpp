@@ -29,6 +29,7 @@
 #include "cocos/renderer/pipeline/PipelineStateManager.h"
 #include "cocos/renderer/pipeline/custom/LayoutGraphTypes.h"
 #include "cocos/renderer/pipeline/custom/details/GslUtils.h"
+#include "render-baseline/BaselineRecorder.h"
 
 namespace cc {
 
@@ -192,7 +193,10 @@ void RenderInstancingQueue::add(
         }
     }
     auto &instancedBuffer = *instanceBuffers[iter->second];
+    const uint64_t tBaseline = render::baseline::timeStart();
     instancedBuffer.merge(&submodel, passID);
+    render::baseline::timeEnd(render::baseline::Timer::Merge, tBaseline);
+    render::baseline::recordMerge(&submodel, passID);
 }
 
 void RenderInstancingQueue::sort() {

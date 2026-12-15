@@ -51,6 +51,9 @@ import { ReflectionProbeType } from '../../3d/reflection-probe/reflection-probe-
 import type { SH } from '../../gi/light-probe/sh';
 import type { PipelineSceneData } from '../../rendering';
 import { getPipelineSceneData } from '../../rendering/pipeline-scene-data-utils';
+import {
+    BaselineCounter, BaselineTimer, baselineCount, baselineTimeEnd, baselineTimeStart,
+} from '../../render-baseline';
 
 const m4_1 = new Mat4();
 
@@ -677,8 +680,11 @@ export class Model {
      * @param stamp time stamp
      */
     public updateTransform (stamp: number): void {
+        const tBaseline = baselineTimeStart(BaselineTimer.Transform);
+        baselineCount(BaselineCounter.TransformChecks, 1);
         const node = this.transform;
         if (node.hasChangedFlags || node.isTransformDirty()) {
+            baselineCount(BaselineCounter.TransformHits, 1);
             node.updateWorldTransform();
             this._localDataUpdated = true;
             const worldBounds = this._worldBounds;
@@ -686,6 +692,7 @@ export class Model {
                 this._modelBounds.transform(node._mat, node._pos, node._rot, node._scale, worldBounds);
             }
         }
+        baselineTimeEnd(BaselineTimer.Transform, tBaseline);
     }
 
     /**
@@ -710,6 +717,7 @@ export class Model {
      * @param stamp time stamp
      */
     public updateUBOs (stamp: number): void {
+        const tBaseline = baselineTimeStart(BaselineTimer.Ubo);
         const subModels = this._subModels;
         for (let i = 0; i < subModels.length; i++) {
             subModels[i].update();
@@ -720,7 +728,8 @@ export class Model {
         const shadows = this.node.scene.globals.shadows;
         const forceUpdateUBO = shadows.enabled && shadows.type === ShadowType.Planar;
 
-        if (!this._localDataUpdated) { return; }
+        if (!this._localDataUpdated) { baselineTimeEnd(BaselineTimer.Ubo, tBaseline); return; }
+        baselineCount(BaselineCounter.UboHits, 1);
         this._localDataUpdated = false;
 
         const worldMatrix = this.transform._mat;
@@ -743,6 +752,7 @@ export class Model {
             Mat4.toArray(this._localData, m4_1, UBOLocalEnum.MAT_WORLD_IT_OFFSET);
             this._localBuffer.update(this._localData);
         }
+        baselineTimeEnd(BaselineTimer.Ubo, tBaseline);
     }
 
     /**

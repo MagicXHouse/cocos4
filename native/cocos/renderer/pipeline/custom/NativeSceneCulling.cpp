@@ -4,6 +4,7 @@
 #include "cocos/renderer/pipeline/custom/NativeBuiltinUtils.h"
 #include "cocos/renderer/pipeline/custom/NativePipelineTypes.h"
 #include "cocos/renderer/pipeline/custom/RenderGraphTypes.h"
+#include "render-baseline/BaselineRecorder.h"
 #include "cocos/renderer/pipeline/custom/details/GslUtils.h"
 #include "cocos/scene/DirectionalLight.h"
 #include "cocos/scene/Octree.h"
@@ -183,6 +184,7 @@ void SceneCulling::collectCullingQueries(const RenderGraph& rg) {
             continue;
         }
         const auto frustomCulledResultID = getOrCreateFrustumCulling(sceneData);
+        render::baseline::requestQuery(frustomCulledResultID.value);
         const auto lightBoundsCullingID = getOrCreateLightBoundsCulling(sceneData, frustomCulledResultID);
 
         // Get render queue phaseLayoutID
@@ -376,6 +378,11 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
             const auto& camera = probe ? *probe->getCamera() : *key.camera;
             CC_EXPECTS(frustomCulledResultID.value < frustumCullingResults.size());
             auto& models = frustumCullingResults[frustomCulledResultID.value];
+            auto recordBaselineQuery = [&]() {
+                render::baseline::recordQuery(
+                    frustomCulledResultID.value, models.data(), static_cast<uint32_t>(models.size()),
+                    static_cast<uint32_t>(scene->getModels().size()), &camera, light, level, bCastShadow, probe);
+            };
 
             if (probe) {
                 sceneCulling(
@@ -386,6 +393,7 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
                     bProbePass,
                     probe,
                     models);
+                recordBaselineQuery();
                 continue;
             }
 
@@ -400,6 +408,7 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
                             bProbePass,
                             nullptr,
                             models);
+                        recordBaselineQuery();
                         break;
                     case scene::LightType::DIRECTIONAL: {
                         const auto* mainLight = dynamic_cast<const scene::DirectionalLight*>(light);
@@ -413,6 +422,7 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
                                 bProbePass,
                                 nullptr,
                                 models);
+                            recordBaselineQuery();
                         }
                     } break;
                     default:
@@ -428,6 +438,7 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
                     bProbePass,
                     nullptr,
                     models);
+                recordBaselineQuery();
             }
         }
     }
@@ -699,10 +710,21 @@ void SceneCulling::buildRenderQueues(
     const NativePipeline& ppl) {
     kPipelineSceneData = ppl.pipelineSceneData;
     kLayoutGraph = &lg;
+    const uint64_t tBaseline = render::baseline::timeStart();
+    const uint64_t tCollect = render::baseline::timeStart();
     collectCullingQueries(rg);
+    render::baseline::timeEnd(render::baseline::Timer::CullCollect, tCollect);
+    const uint64_t tFrustum = render::baseline::timeStart();
     batchFrustumCulling(ppl);
+    render::baseline::timeEnd(render::baseline::Timer::CullFrustum, tFrustum);
+    const uint64_t tLight = render::baseline::timeStart();
     batchLightBoundsCulling(); // cull frustum-culling's results by light bounds
+    render::baseline::timeEnd(render::baseline::Timer::CullLight, tLight);
+    const uint64_t tFill = render::baseline::timeStart();
     fillRenderQueues();
+    render::baseline::timeEnd(render::baseline::Timer::QueueFill, tFill);
+    render::baseline::afterCulling(this);
+    render::baseline::timeEnd(render::baseline::Timer::CullTotal, tBaseline);
 }
 
 void SceneCulling::clear() noexcept {

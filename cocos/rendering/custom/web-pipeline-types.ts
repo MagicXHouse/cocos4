@@ -19,6 +19,9 @@ import { PipelineSceneData } from '../pipeline-scene-data';
 import { CSMLayers, CSMShadowLayer } from '../shadow/csm-layers';
 import { builtinResMgr } from '../../asset/asset-manager';
 import { TextureCube } from '../../asset/assets';
+import {
+    BaselineTimer, baselineRecordMerge, baselineTimeEnd, baselineTimeStart,
+} from '../../render-baseline';
 
 const _uboVec = new Vec4();
 const _uboVec3 = new Vec3();
@@ -932,7 +935,10 @@ export class RenderInstancingQueue {
         }
 
         const instancedBuffer = this.instanceBuffers[this.passInstances.get(pass)!];
+        const tBaseline = baselineTimeStart(BaselineTimer.Merge);
         instancedBuffer.merge(subModel, passID);
+        baselineTimeEnd(BaselineTimer.Merge, tBaseline);
+        baselineRecordMerge(subModel, passID);
     }
 
     clear (): void {
