@@ -94,6 +94,7 @@ function makeFixture () {
     const scene = new Scene('fixture-abc');
     cclegacy.director.runSceneImmediate(scene);
     const renderScene: RenderScene = scene.renderScene!;
+    (renderScene as any)._name = 'fixture-abc';
 
     const m1 = makeMesh([-0.5, -1, -0.5], [0.5, 1, 0.5]);
     const m2 = makeMesh([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
@@ -420,6 +421,11 @@ describe('S1-02 fixture-abc (W chain: TS SceneCulling)', () => {
         expect(perf.timers[BaselineTimer.CullCollect]).toBeGreaterThan(0);
         expect(perf.timers[BaselineTimer.CullFrustum]).toBeGreaterThan(0);
         expect(perf.timers[BaselineTimer.QueueFill]).toBeGreaterThan(0);
+        // Performance mode must not export per-object details.
+        expect(perf.queries.length).toBe(0);
+        expect(perf.merges.length).toBe(0);
+        expect((perf.queues ?? []).length).toBe(0);
+        expect((perf.drawCalls ?? []).length).toBe(0);
 
         // 2) correctness mode: per-query records + unchanged culling results
         resetBaseline();
@@ -480,6 +486,22 @@ describe('S1-02 fixture-abc (W chain: TS SceneCulling)', () => {
             expect(instSample.counters[BaselineCounter.InstancedValidBytes]).toBe(96);
             expect(instSample.counters[BaselineCounter.InstancedUploadedBytes]).toBe(96);
             expect(uploaded).toBe(96);
+            const traceQueue = (instSample.queues ?? []).find((q) => q.view === 'Wide');
+            expect(traceQueue).toBeTruthy();
+            const traceBatch = traceQueue!.batches[0];
+            expect(traceBatch.instances.map((i) => i.id)).toEqual(['A', 'B']);
+            expect(traceBatch.instances.map((i) => i.attributes.a_matWorld0[3])).toEqual([10, 20]);
+            expect(traceBatch.layout.map((a) => [a.name, a.formatName, a.offset, a.size])).toEqual([
+                ['a_matWorld0', 'RGBA32F', 0, 16],
+                ['a_matWorld1', 'RGBA32F', 16, 16],
+                ['a_matWorld2', 'RGBA32F', 32, 16],
+            ]);
+            expect(traceBatch.stride).toBe(48);
+            expect(traceBatch.instanceCount).toBe(2);
+            expect(traceBatch.upload?.validBytes).toBe(96);
+            expect(traceBatch.upload?.dataHex.length).toBe(192);
+            expect(traceBatch.batchingScheme).toBe(1);
+            expect(instSample.drawCalls).toEqual([]);
         } finally {
             sharedPass._phaseID = savedPass.phaseID;
             sharedPass._batchingScheme = savedPass.batchingScheme;
@@ -528,5 +550,194 @@ describe('S1-02 fixture-abc (W chain: TS SceneCulling)', () => {
             }), 'utf8');
         }
         resetBaseline();
+    });
+
+    test('S1-03 rectification trace: shared query requests/queues and per-query draw items', () => {
+        const idOf = (entity: unknown): string => {
+            for (const id of Object.keys(fx.renderers)) {
+                const m = fx.renderers[id].model;
+                if (m === entity) { return id; }
+                if (m && (m.subModels as unknown[]).indexOf(entity) >= 0) { return id; }
+            }
+            return '?';
+        };
+        const viewOf = (key: { camera: unknown }): string => {
+            for (const name of Object.keys(fx.views)) {
+                if (fx.views[name].camera === key.camera) { return name; }
+            }
+            return 'unknown';
+        };
+        const outDir = process.env.S1_S03_OUT;
+        const saved: Array<{ pass: any; phaseID: number; batchingScheme: number }> = [];
+        try {
+            for (const id of ['A', 'B', 'C']) {
+                const model = fx.renderers[id].model!;
+                for (const subModel of model.subModels) {
+                    for (const pass of subModel.passes as any[]) {
+                        saved.push({ pass, phaseID: pass._phaseID, batchingScheme: pass._batchingScheme });
+                        pass._phaseID = PHASE_ID;
+                        pass._batchingScheme = 0;
+                    }
+                }
+            }
+            fx.renderScene.update(1);
+
+            const rg = new RenderGraph();
+            for (const phase of [PHASE_ID, 1]) {
+                const queue = new RenderQueue(0, phase);
+                const queueV = rg.addVertex<any>(
+                    RenderGraphValue.Queue as any, queue, `rect-queue-${phase}`, '', new RenderData(), true, rg.N,
+                );
+                rg.addVertex<any>(
+                    RenderGraphValue.Scene as any,
+                    new SceneData(fx.renderScene, fx.views.Wide.camera, SceneFlags.OPAQUE,
+                        new LightInfo(), CullingFlags.CAMERA_FRUSTUM, null),
+                    `rect-scene-${phase}`, '', new RenderData(), true, queueV,
+                );
+            }
+            const lg = new LayoutGraphData();
+            const pplSceneData = new PipelineSceneData();
+            fx.culling.clear();
+            fx.culling.buildRenderQueues(rg, lg, pplSceneData);
+            expect(fx.culling.frustumCullingResults[0].map(idOf)).toEqual(['A', 'B']);
+
+            resetBaseline();
+            configureBaseline({ mode: BaselineMode.CORRECTNESS, idOf, viewOf });
+            beginBaselineFrame(400);
+            const frame = getBaselineFrames();
+            // Re-run the same graph under correctness mode so the trace is actually captured.
+            fx.culling.clear();
+            fx.culling.buildRenderQueues(rg, lg, pplSceneData);
+            endBaselineFrame();
+            const frames = getBaselineFrames();
+            expect(frame.length).toBe(0);
+            expect(frames.length).toBe(1);
+            const sample = frames[0];
+            expect(sample.queries.length).toBe(1);
+            const q = sample.queries[0];
+            expect(q.scene).toBe('fixture-abc');
+            expect(q.view).toBe('Wide');
+            expect(q.requestedBy).toBe(2);
+            expect(q.requests!.length).toBe(2);
+            expect(q.consumers!.length).toBe(2);
+            expect(new Set(q.requests!.map((r) => r.id)).size).toBe(2);
+            expect(q.visible).toEqual(['A', 'B']);
+            const traceQueues = sample.queues!;
+            expect(traceQueues.length).toBe(2);
+            expect(traceQueues.map((t) => t.phase).sort()).toEqual(['#0', '#1']);
+            const phase0 = traceQueues.find((t) => t.phase === '#0')!;
+            expect(phase0.draws.map((d) => d.id)).toEqual(['A', 'B']);
+            expect(phase0.draws.map((d) => d.submesh)).toEqual([0, 0]);
+            expect(phase0.draws.map((d) => d.pass)).toEqual([0, 0]);
+            expect(phase0.draws.map((d) => d.occurrence)).toEqual([0, 0]);
+            const phase1 = traceQueues.find((t) => t.phase === '#1')!;
+            expect(phase1.draws.length).toBe(0);
+            expect(phase0.batches.length).toBe(0);
+            expect(phase1.batches.length).toBe(0);
+            if (outDir) {
+                fs.ensureDirSync(outDir);
+                fs.writeFileSync(`${outDir}/trace.ndjson`, `${JSON.stringify(sample)}\n`, 'utf8');
+            }
+        } finally {
+            for (const s of saved) {
+                s.pass._phaseID = s.phaseID;
+                s.pass._batchingScheme = s.batchingScheme;
+            }
+            resetBaseline();
+        }
+    });
+
+    test('S1-03 multi-view instanced sample (for comparator wrong-view fault)', () => {
+        const idOf = (entity: unknown): string => {
+            for (const id of Object.keys(fx.renderers)) {
+                const m = fx.renderers[id].model;
+                if (m === entity) { return id; }
+                if (m && (m.subModels as unknown[]).indexOf(entity) >= 0) { return id; }
+            }
+            return '?';
+        };
+        const viewOf = (key: { camera: unknown }): string => {
+            for (const name of Object.keys(fx.views)) {
+                if (fx.views[name].camera === key.camera) { return name; }
+            }
+            return 'unknown';
+        };
+        const outDir = process.env.S1_S03_OUT;
+        const device = (cclegacy.director.root as any).device;
+        const savedFeatures = device._features[Feature.INSTANCED_ARRAYS];
+        const savedPasses: Array<{ pass: any; phaseID: number; batchingScheme: number }> = [];
+        try {
+            device._features[Feature.INSTANCED_ARRAYS] = true;
+            for (const id of ['A', 'B']) {
+                const model = fx.renderers[id].model!;
+                const subModel: any = model.subModels[0];
+                const pass: any = subModel.passes[0];
+                savedPasses.push({ pass, phaseID: pass._phaseID, batchingScheme: pass._batchingScheme });
+                pass._phaseID = PHASE_ID;
+                pass._batchingScheme = 1;
+                const attrs = ['a_matWorld0', 'a_matWorld1', 'a_matWorld2'].map((name) => ({
+                    name, format: Format.RGBA32F, isNormalized: false, isInstanced: true, location: 0,
+                }));
+                subModel.UpdateInstancedAttributes(attrs as any);
+                (subModel.descriptorSet as any).getTexture = (): any => ({ objectID: 0 });
+                model.invalidateLocalData();
+            }
+            fx.renderScene.update(1);
+
+            const rg = new RenderGraph();
+            for (const viewName of ['Left', 'Wide']) {
+                const queue = new RenderQueue(0, PHASE_ID);
+                const queueV = rg.addVertex<any>(
+                    RenderGraphValue.Queue as any, queue, `mv-queue-${viewName}`, '', new RenderData(), true, rg.N,
+                );
+                rg.addVertex<any>(
+                    RenderGraphValue.Scene as any,
+                    new SceneData(fx.renderScene, fx.views[viewName].camera, SceneFlags.OPAQUE,
+                        new LightInfo(), CullingFlags.CAMERA_FRUSTUM, null),
+                    `mv-scene-${viewName}`, '', new RenderData(), true, queueV,
+                );
+            }
+            const lg = new LayoutGraphData();
+            const pplSceneData = new PipelineSceneData();
+
+            resetBaseline();
+            configureBaseline({ mode: BaselineMode.CORRECTNESS, idOf, viewOf });
+            beginBaselineFrame(500);
+            fx.culling.clear();
+            fx.culling.buildRenderQueues(rg, lg, pplSceneData);
+            fx.culling.uploadInstancing({
+                updateBuffer: (): void => {},
+            } as any);
+            endBaselineFrame();
+            const frames = getBaselineFrames();
+            expect(frames.length).toBe(1);
+            const sample = frames[0];
+            expect(sample.queries.map((q) => q.view).sort()).toEqual(['Left', 'Wide']);
+            const wide = sample.queries.find((q) => q.view === 'Wide')!;
+            const left = sample.queries.find((q) => q.view === 'Left')!;
+            expect(wide.visible).toEqual(['A', 'B']);
+            expect(left.visible).toEqual(['A']);
+            expect(wide.consumers!.length).toBe(1);
+            expect(left.consumers!.length).toBe(1);
+            const wideQueue = sample.queues!.find((q) => q.id === wide.consumers![0])!;
+            const leftQueue = sample.queues!.find((q) => q.id === left.consumers![0])!;
+            expect(wideQueue.batches.length).toBe(1);
+            expect(leftQueue.batches.length).toBe(1);
+            expect(wideQueue.batches[0].instances.map((i) => i.id)).toEqual(['A', 'B']);
+            expect(leftQueue.batches[0].instances.map((i) => i.id)).toEqual(['A']);
+            expect(wideQueue.batches[0].upload?.validBytes).toBe(96);
+            expect(leftQueue.batches[0].upload?.validBytes).toBe(48);
+            if (outDir) {
+                fs.ensureDirSync(outDir);
+                fs.writeFileSync(`${outDir}/multi-view-instancing.ndjson`, `${JSON.stringify(sample)}\n`, 'utf8');
+            }
+        } finally {
+            for (const s of savedPasses) {
+                s.pass._phaseID = s.phaseID;
+                s.pass._batchingScheme = s.batchingScheme;
+            }
+            device._features[Feature.INSTANCED_ARRAYS] = savedFeatures;
+            resetBaseline();
+        }
     });
 });

@@ -62,6 +62,8 @@ public:
     inline uint32_t getSize() const { return _size; }
     inline BufferFlags getFlags() const { return _flags; }
     inline bool isBufferView() const { return _isBufferView; }
+    /** CPU staging mirror (valid when BufferFlagBit::ENABLE_STAGING_WRITE is set). Diagnostic read-only. */
+    inline const uint8_t *getStagingData() const { return _data.get(); }
 
 protected:
     virtual void doInit(const BufferInfo &info) = 0;

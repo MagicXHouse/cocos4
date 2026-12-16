@@ -274,9 +274,9 @@ function addRenderObject (
             // add object to queue
             if (pass.batchingScheme === BatchingSchemes.INSTANCING) {
                 if (is_blend) {
-                    queue.transparentInstancingQueue.add(pass, subModel, passIdx);
+                    queue.transparentInstancingQueue.add(pass, subModel, passIdx, subModelIdx);
                 } else {
-                    queue.opaqueInstancingQueue.add(pass, subModel, passIdx);
+                    queue.opaqueInstancingQueue.add(pass, subModel, passIdx, subModelIdx);
                 }
             } else if (is_blend) {
                 queue.transparentQueue.add(model, depth, subModelIdx, passIdx);

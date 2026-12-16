@@ -101,7 +101,11 @@ void InstancedBuffer::merge(scene::SubModel *subModel, uint32_t passIdx, gfx::Sh
             if (instance.drawInfo.instanceCount >= MAX_CAPACITY) {
                 continue;
             }
+            const uint32_t slot = instance.drawInfo.instanceCount;
             appendInstance(instance, attrs.buffer, shader, descriptorSet);
+            if (render::baseline::isCorrectnessEnabled()) {
+                render::baseline::recordInstanceSlot(this, static_cast<uint32_t>(idx), slot, subModel, passIdx);
+            }
             return;
         }
     }
@@ -119,6 +123,9 @@ void InstancedBuffer::merge(scene::SubModel *subModel, uint32_t passIdx, gfx::Sh
         reflectionProbeCubemap,
         reflectionProbePlanarMap,
         reflectionProbeBlendCubemap);
+    if (render::baseline::isCorrectnessEnabled()) {
+        render::baseline::recordInstanceSlot(this, static_cast<uint32_t>(_instances.size() - 1), 0, subModel, passIdx);
+    }
 }
 
 void InstancedBuffer::appendInstance(InstancedItem &instance,
@@ -199,7 +206,8 @@ void InstancedBuffer::createInstance(const ccstd::string &key,
 
 void InstancedBuffer::uploadBuffers(gfx::CommandBuffer *cmdBuff) const {
     const uint64_t tBaseline = render::baseline::timeStart();
-    for (const auto &instance : _instances) {
+    for (size_t itemIndex = 0; itemIndex < _instances.size(); ++itemIndex) {
+        const auto &instance = _instances[itemIndex];
         if (!instance.drawInfo.instanceCount) continue;
 
         // `instance.data` is only guaranteed to hold `instance.capacity * instance.stride` bytes.
@@ -213,6 +221,10 @@ void InstancedBuffer::uploadBuffers(gfx::CommandBuffer *cmdBuff) const {
         CC_ASSERT(validSize <= dataCapacity);
         cmdBuff->updateBuffer(instance.vb, instance.data, validSize);
         render::baseline::recordUpload(validSize);
+        if (render::baseline::isCorrectnessEnabled()) {
+            render::baseline::recordInstanceUpload(this, static_cast<uint32_t>(itemIndex), instance.data, validSize,
+                                                   instance.stride, instance.drawInfo.instanceCount);
+        }
         instance.ia->setInstanceCount(instance.drawInfo.instanceCount);
     }
     render::baseline::timeEnd(render::baseline::Timer::Upload, tBaseline);

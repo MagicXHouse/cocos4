@@ -724,6 +724,9 @@ void SceneCulling::buildRenderQueues(
     fillRenderQueues();
     render::baseline::timeEnd(render::baseline::Timer::QueueFill, tFill);
     render::baseline::afterCulling(this);
+    if (render::baseline::isCorrectnessEnabled()) {
+        render::baseline::afterCullingTrace(this, &rg, &lg);
+    }
     render::baseline::timeEnd(render::baseline::Timer::CullTotal, tBaseline);
 }
 

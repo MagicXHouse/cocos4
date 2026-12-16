@@ -29,11 +29,12 @@ import { UNIFORM_LIGHTMAP_TEXTURE_BINDING, UNIFORM_REFLECTION_PROBE_BLEND_CUBEMA
     IRenderPass,
     getPassPool } from './define';
 import { BufferUsageBit, MemoryUsageBit, Device, InputAssembler, InputAssemblerInfo,
-    Attribute, Buffer, BufferInfo, CommandBuffer, Shader, DescriptorSet  } from '../gfx';
+    Attribute, Buffer, BufferInfo, CommandBuffer, Shader, DescriptorSet, FormatInfos, FormatType } from '../gfx';
 import type { Texture } from '../gfx';
 import { RecyclePool } from '../core/memop';
 import {
-    BaselineTimer, baselineRecordUpload, baselineTimeEnd, baselineTimeStart,
+    BaselineTimer, baselineRecordInstanceSlot, baselineRecordInstanceUpload, baselineRecordUpload,
+    baselineTimeEnd, baselineTimeStart, isBaselineCorrectnessEnabled,
 } from '../render-baseline';
 
 export function instancingCompareFn (l: InstancedBuffer, r: InstancedBuffer): number {
@@ -60,6 +61,31 @@ export interface IInstancedItem {
 
 const INITIAL_CAPACITY = 32;
 const MAX_CAPACITY = 1024;
+
+function buildTraceLayout (attributes: Attribute[], stride: number): any[] {
+    const out: any[] = [];
+    let offset = 0;
+    for (const attr of attributes) {
+        const info = FormatInfos[attr.format];
+        let type = 'other';
+        if (info.type === FormatType.FLOAT || info.type === FormatType.UFLOAT) { type = 'float'; }
+        else if (info.type === FormatType.UINT) { type = 'uint'; }
+        else if (info.type === FormatType.INT) { type = 'int'; }
+        out.push({
+            name: attr.name,
+            format: attr.format,
+            formatName: info.name,
+            offset,
+            size: info.size,
+            count: info.count,
+            type,
+            isNormalized: attr.isNormalized,
+            location: attr.location,
+        });
+        offset += info.size;
+    }
+    return out;
+}
 
 export class InstancedBuffer {
     public instances: IInstancedItem[] = [];
@@ -89,7 +115,7 @@ export class InstancedBuffer {
         this._instanceMap.clear();
     }
 
-    public merge (subModel: SubModel, passIdx: number, shaderImplant: Shader | null = null): void {
+    public merge (subModel: SubModel, passIdx: number, shaderImplant: Shader | null = null, subModelIdx = -1): void {
         const attrs = subModel.instancedAttributeBlock;
         const stride = attrs.buffer.length;
         if (!stride) { return; } // we assume per-instance attributes are always present
@@ -117,11 +143,18 @@ export class InstancedBuffer {
             + `${reflectionProbeCubemap.objectID}/${reflectionProbePlanarMap.objectID}/`
             + `${ENABLE_PROBE_BLEND ? reflectionProbeBlendCubemap!.objectID : 0}/${stride}`;
         const mappedInstances = this._instanceMap.get(key);
+        const trace = isBaselineCorrectnessEnabled();
         if (mappedInstances) {
             for (let i = 0; i < mappedInstances.length; ++i) {
                 const instance = mappedInstances[i];
                 if (instance.count >= MAX_CAPACITY) { continue; }
+                const slot = instance.count;
                 this._appendInstance(instance, attrs.buffer, shader, descriptorSet);
+                if (trace && instance.count > slot) {
+                    baselineRecordInstanceSlot(
+                        instance, subModel, passIdx, subModelIdx, slot, buildTraceLayout(attrs.attributes, stride), stride,
+                    );
+                }
                 return;
             }
         }
@@ -140,6 +173,12 @@ export class InstancedBuffer {
             reflectionProbePlanarMap,
             reflectionProbeBlendCubemap,
         );
+        if (trace) {
+            const created = this.instances[this.instances.length - 1];
+            baselineRecordInstanceSlot(
+                created, subModel, passIdx, subModelIdx, 0, buildTraceLayout(attrs.attributes, stride), stride,
+            );
+        }
     }
 
     private _appendInstance (instance: IInstancedItem, data: Uint8Array, shader: Shader, descriptorSet: DescriptorSet): void {
@@ -241,6 +280,7 @@ export class InstancedBuffer {
             instance.ia.instanceCount = instance.count;
             cmdBuff.updateBuffer(instance.vb, instance.data.buffer as ArrayBuffer, instance.count * instance.stride);
             baselineRecordUpload(instance.count * instance.stride);
+            baselineRecordInstanceUpload(instance, instance.count, instance.stride, instance.data);
         }
         baselineTimeEnd(BaselineTimer.Upload, tBaseline);
     }

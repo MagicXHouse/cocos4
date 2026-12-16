@@ -512,6 +512,7 @@ struct DrawInstance {
     float depth{0};
     uint32_t shaderID{0};
     uint32_t passIndex{0};
+    uint32_t subModelIndex{0xFFFFFFFF};
 };
 
 struct ProbeHelperQueue {
@@ -585,7 +586,7 @@ struct RenderDrawQueue {
     void add(const scene::Model &model, float depth, uint32_t subModelIdx, uint32_t passIdx);
     void sortOpaqueOrCutout();
     void sortTransparent();
-    void recordCommandBuffer(gfx::RenderPass *renderPass, uint32_t subpassIndex, gfx::CommandBuffer *cmdBuffer, uint32_t lightByteOffset = 0xFFFFFFFF) const;
+    void recordCommandBuffer(gfx::RenderPass *renderPass, uint32_t subpassIndex, gfx::CommandBuffer *cmdBuffer, uint32_t lightByteOffset = 0xFFFFFFFF, const void *ownerQueue = nullptr, bool transparent = false) const;
 
     ccstd::pmr::vector<DrawInstance> instances;
 };

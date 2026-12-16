@@ -114,7 +114,7 @@ void Model::destroy() {
 
 void Model::updateTransform(uint32_t stamp) {
     CC_PROFILE(ModelUpdateTransform);
-    const uint64_t tBaseline = render::baseline::timeStart();
+    const uint64_t tBaseline = render::baseline::detailTimeStart();
     render::baseline::count(render::baseline::Counter::TransformChecks, 1.0);
     if (isModelImplementedInJS()) {
         if (!_isCalledFromJS) {
@@ -169,7 +169,7 @@ void Model::updateWorldBoundsForJSBakedSkinningModel(geometry::AABB *aabb) {
 
 void Model::updateUBOs(uint32_t stamp) {
     CC_PROFILE(ModelUpdateUBOs);
-    const uint64_t tBaseline = render::baseline::timeStart();
+    const uint64_t tBaseline = render::baseline::detailTimeStart();
     if (isModelImplementedInJS()) {
         if (!_isCalledFromJS) {
             emit<UpdateUBO>(stamp);
@@ -251,6 +251,9 @@ void Model::updateUBOs(uint32_t stamp) {
             }
         }
 
+        if (render::baseline::isCorrectnessEnabled()) {
+            render::baseline::recordLocalUbo(_localBuffer, worldMatrix.m);
+        }
         _localBuffer->update();
         const bool enableOcclusionQuery = Root::getInstance()->getPipeline()->isOcclusionQueryEnabled();
         if (enableOcclusionQuery) {

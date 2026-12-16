@@ -172,6 +172,8 @@ export class DrawInstance {
     depth: number;
     shaderID: number;
     passIndex: number;
+    /** index of subModel within its owner model (used by S1 trace; no render semantics) */
+    subModelIndex: number;
 
     constructor (
         subModel: SubModel | null = null,
@@ -180,6 +182,7 @@ export class DrawInstance {
         depth = 0,
         shaderID = 0,
         passIndex = 0,
+        subModelIndex = -1,
     ) {
         this.subModel = subModel;
         this.priority = priority;
@@ -187,6 +190,7 @@ export class DrawInstance {
         this.depth = depth;
         this.shaderID = shaderID;
         this.passIndex = passIndex;
+        this.subModelIndex = subModelIndex;
     }
     update (
         subModel: SubModel | null = null,
@@ -195,6 +199,7 @@ export class DrawInstance {
         depth = 0,
         shaderID = 0,
         passIndex = 0,
+        subModelIndex = -1,
     ): void {
         this.subModel = subModel;
         this.priority = priority;
@@ -202,6 +207,7 @@ export class DrawInstance {
         this.depth = depth;
         this.shaderID = shaderID;
         this.passIndex = passIndex;
+        this.subModelIndex = subModelIndex;
     }
 }
 
@@ -836,7 +842,7 @@ export class RenderDrawQueue {
         const hash = (0 << 30) | (passPriority as number << 16) | (modelPriority as number << 8) | passIdx;
         const priority = model.priority;
         const instance = instancePool.add();
-        instance.update(subModel, priority, hash, depth, shaderId, passIdx);
+        instance.update(subModel, priority, hash, depth, shaderId, passIdx, subModelIdx);
         this.instances.push(instance);
     }
     /**
@@ -919,7 +925,7 @@ export class RenderInstancingQueue {
         return this.passInstances.size === 0;
     }
 
-    add (pass: Pass, subModel: SubModel, passID: number): void {
+    add (pass: Pass, subModel: SubModel, passID: number, subModelIdx = -1): void {
         const iter = this.passInstances.get(pass);
         if (iter === undefined) {
             const instanceBufferID = this.passInstances.size;
@@ -936,7 +942,7 @@ export class RenderInstancingQueue {
 
         const instancedBuffer = this.instanceBuffers[this.passInstances.get(pass)!];
         const tBaseline = baselineTimeStart(BaselineTimer.Merge);
-        instancedBuffer.merge(subModel, passID);
+        instancedBuffer.merge(subModel, passID, null, subModelIdx);
         baselineTimeEnd(BaselineTimer.Merge, tBaseline);
         baselineRecordMerge(subModel, passID);
     }

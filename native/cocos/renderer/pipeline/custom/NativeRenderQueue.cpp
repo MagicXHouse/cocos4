@@ -114,7 +114,7 @@ void RenderDrawQueue::add(const scene::Model &model, float depth, uint32_t subMo
     const auto hash = (0 << 30) | (passPriority << 16) | (modelPriority << 8) | passIdx;
     const auto priority = model.getPriority();
 
-    instances.emplace_back(DrawInstance{subModel, priority, hash, depth, shaderId, passIdx});
+    instances.emplace_back(DrawInstance{subModel, priority, hash, depth, shaderId, passIdx, subModelIdx});
 }
 
 void RenderDrawQueue::sortOpaqueOrCutout() {
@@ -134,7 +134,8 @@ void RenderDrawQueue::sortTransparent() {
 void RenderDrawQueue::recordCommandBuffer(
     gfx::RenderPass *renderPass, uint32_t subpassIndex,
     gfx::CommandBuffer *cmdBuff,
-    uint32_t lightByteOffset) const {
+    uint32_t lightByteOffset,
+    const void *ownerQueue, bool transparent) const {
     for (const auto &instance : instances) {
         const auto *subModel = instance.subModel;
 
@@ -153,6 +154,9 @@ void RenderDrawQueue::recordCommandBuffer(
             cmdBuff->bindDescriptorSet(pipeline::localSet, subModel->getDescriptorSet());
         }
         cmdBuff->bindInputAssembler(inputAssembler);
+        if (render::baseline::isCorrectnessEnabled()) {
+            render::baseline::recordDraw(ownerQueue, subModel, passIdx, lightByteOffset, transparent);
+        }
         cmdBuff->draw(inputAssembler);
     }
 }
@@ -193,7 +197,7 @@ void RenderInstancingQueue::add(
         }
     }
     auto &instancedBuffer = *instanceBuffers[iter->second];
-    const uint64_t tBaseline = render::baseline::timeStart();
+    const uint64_t tBaseline = render::baseline::detailTimeStart();
     instancedBuffer.merge(&submodel, passID);
     render::baseline::timeEnd(render::baseline::Timer::Merge, tBaseline);
     render::baseline::recordMerge(&submodel, passID);
@@ -274,13 +278,13 @@ void NativeRenderQueue::recordCommands(
     SceneFlags sceneFlags) const {
     if (any(sceneFlags & (SceneFlags::OPAQUE | SceneFlags::MASK))) {
         opaqueQueue.recordCommandBuffer(
-            renderPass, subpassIndex, cmdBuffer, lightByteOffset);
+            renderPass, subpassIndex, cmdBuffer, lightByteOffset, this, false);
         opaqueInstancingQueue.recordCommandBuffer(
             renderPass, subpassIndex, cmdBuffer, lightByteOffset);
     }
     if (any(sceneFlags & SceneFlags::BLEND)) {
         transparentQueue.recordCommandBuffer(
-            renderPass, subpassIndex, cmdBuffer, lightByteOffset);
+            renderPass, subpassIndex, cmdBuffer, lightByteOffset, this, true);
         transparentInstancingQueue.recordCommandBuffer(
             renderPass, subpassIndex, cmdBuffer, lightByteOffset);
     }
