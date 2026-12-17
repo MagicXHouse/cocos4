@@ -34,7 +34,7 @@ import { TransformBit } from '../../scene-graph/node-enum';
 import { DrawBatch2D } from '../../2d/renderer/draw-batch';
 import { LODGroup } from '../scene/lod-group';
 import {
-    BaselineCounter, BaselineTimer, baselineCount, baselineTimeEnd, baselineTimeStart,
+    BaselineCounter, BaselineTimer, baselineCount, baselineRecordMembership, baselineTimeEnd, baselineTimeStart,
 } from '../../render-baseline';
 
 export interface IRenderSceneInfo {
@@ -510,9 +510,11 @@ export class RenderScene {
      * @param m The model.
      */
     public addModel (m: Model): void {
+        const wasPresent = m.scene === this;
         m.attachToScene(this);
         this._models.push(m);
         baselineCount(BaselineCounter.Registrations, 1);
+        baselineRecordMembership(m, wasPresent, m.scene === this);
     }
 
     /**
@@ -523,10 +525,12 @@ export class RenderScene {
     public removeModel (model: Model): void {
         for (let i = 0; i < this._models.length; ++i) {
             if (this._models[i] === model) {
+                const wasPresent = model.scene === this;
                 this._lodStateCache.removeModel(model);
                 model.detachFromScene();
                 this._models.splice(i, 1);
                 baselineCount(BaselineCounter.Removals, 1);
+                baselineRecordMembership(model, wasPresent, model.scene === this);
 
                 return;
             }
@@ -540,8 +544,10 @@ export class RenderScene {
     public removeModels (): void {
         baselineCount(BaselineCounter.Removals, this._models.length);
         this._models.forEach((m) => {
+            const wasPresent = m.scene === this;
             this._lodStateCache.removeModel(m);
             m.detachFromScene();
+            baselineRecordMembership(m, wasPresent, m.scene === this);
             m.destroy();
         });
         this._models.length = 0;

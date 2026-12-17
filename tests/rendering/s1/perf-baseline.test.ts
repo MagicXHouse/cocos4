@@ -19,6 +19,7 @@
  *   S1_S04_WARMUP    default 120 (per round, recorder off)
  *   S1_S04_FRAMES    default 600 (per round, recorder on; plus one off pass for diagnostic overhead)
  *   S1_S04_DIAG      "0" disables the off pass
+ *   S1_LOGICAL_DIAG  "1" runs only the short P04-addremove membership checks
  *   S1_S04_P07_REPEATS default 3
  *
  * Scenes are all placed along -Z (object i at z=-i) with the camera at z=1000 looking -Z,
@@ -43,8 +44,8 @@ import { LayoutGraphData } from '../../../cocos/rendering/custom/layout-graph';
 import { PipelineSceneData } from '../../../cocos/rendering/pipeline-scene-data';
 import { Feature, Format } from '../../../cocos/gfx';
 import {
-    BASELINE_COUNTER_NAMES, BASELINE_TIMER_NAMES, BaselineMode,
-    beginBaselineFrame, configureBaseline, endBaselineFrame, getBaselineFrames, resetBaseline,
+    BASELINE_COUNTER_NAMES, BASELINE_TIMER_NAMES, BaselineCounter, BaselineMode,
+    beginBaselineFrame, configureBaseline, endBaselineFrame, getBaselineFrames, getBaselineMode, resetBaseline,
 } from '../../../cocos/render-baseline';
 import type { RenderScene } from '../../../cocos/render-scene/core/render-scene';
 
@@ -385,6 +386,120 @@ function writeNames (outDir: string): void {
     }, undefined, 2)}\n`, 'utf8');
 }
 
+function runMembershipDiagnostic (): void {
+    const dir = outDirOrThrow();
+    writeNames(dir);
+    expect(getBaselineMode()).toBe(BaselineMode.OFF);
+    configureBaseline();
+    const built = buildSteadyScenario('P04-addremove');
+    const { renderScene, objects } = built;
+    const capture = makeCapture(built);
+    // P04 assigns unique immutable names at creation. A pooled Model or a queue index is not an ID.
+    const subIds = new WeakMap<object, string>();
+    const idOf = (entity: unknown): string => {
+        const id = (entity as { node?: Node }).node?.name ?? subIds.get(entity as object);
+        if (!id) { throw new Error('Unidentified P04 entity'); }
+        return id;
+    };
+    const checkScene = (): void => {
+        const models = renderScene.models;
+        expect(models.length).toBe(5000);
+        expect(models.every((m) => m.scene === renderScene)).toBe(true);
+        const ids = models.map(idOf);
+        expect(new Set(ids).size).toBe(models.length);
+        expect(ids.sort()).toEqual(objects.map((o) => o.node.name).sort());
+        for (const model of models) {
+            for (const sub of model.subModels) { subIds.set(sub, model.node.name); }
+        }
+    };
+    const finish = (kind: string, added: string[], removed: string[], refreshed: string[]): void => {
+        checkScene();
+        capture();
+        endBaselineFrame();
+        const sample = getBaselineFrames().slice(-1)[0];
+        const { frame, counters, membership } = sample;
+        const events = membership!.events!;
+        const actualAdded = events.filter((e) => e.logical && e.added).map((e) => e.id);
+        const actualRemoved = events.filter((e) => e.logical && !e.added).map((e) => e.id);
+        const net = membership!.additions - membership!.removals;
+        const row = { kind, frame, counters, membership, net, total: renderScene.models.length };
+        fs.appendFileSync(path.join(dir, 'diagnostic.ndjson'), JSON.stringify(row) + '\n');
+        const groups = { kind, frame, added, actualAdded, removed, actualRemoved, refreshed };
+        fs.appendFileSync(path.join(dir, 'ids.ndjson'), JSON.stringify(groups) + '\n');
+        expect(actualAdded).toEqual(added);
+        expect(actualRemoved).toEqual(removed);
+        expect(events.filter((e) => !e.logical && e.added).map((e) => e.id)).toEqual(refreshed);
+        expect(events.filter((e) => !e.logical && !e.added).map((e) => e.id)).toEqual(refreshed);
+        expect(counters[BaselineCounter.Registrations]).toBe(added.length + refreshed.length);
+        expect(counters[BaselineCounter.Removals]).toBe(removed.length + refreshed.length);
+        expect(counters[BaselineCounter.Models]).toBe(5000);
+        expect(membership!.additions).toBe(added.length);
+        expect(membership!.removals).toBe(removed.length);
+        expect(net).toBe(0);
+    };
+    try {
+        beginBaselineFrame(-1);
+        built.beforeFrame!(-1);
+        capture();
+        endBaselineFrame();
+        expect(getBaselineFrames()).toEqual([]);
+        checkScene();
+        configureBaseline({ mode: BaselineMode.PERFORMANCE | BaselineMode.CORRECTNESS, idOf });
+        for (let frame = 0; frame < 2; ++frame) {
+            // Independent oracle: compare actual workload nodes, then verify all live render models.
+            const before = new Map(objects.map((o) => [o.node, o.node.name] as const));
+            beginBaselineFrame(frame);
+            built.beforeFrame!(frame);
+            const added: string[] = [];
+            for (const { node } of objects) {
+                if (!before.delete(node)) { added.push(node.name); }
+            }
+            const removed = Array.from(before.values());
+            expect(added.length).toBe(100);
+            expect(removed.length).toBe(100);
+            finish('P04-addremove', added, removed, added);
+        }
+        beginBaselineFrame(2);
+        finish('idle', [], [], []);
+
+        const { mr, node } = objects[0];
+        const model = mr.model!;
+        beginBaselineFrame(3);
+        // Two redundant bindings, followed by two real exits and entries of the same ID.
+        for (let i = 0; i < 2; ++i) { mr.mesh = mr.mesh; }
+        setupInstancedModel(mr);
+        for (let i = 0; i < 2; ++i) {
+            mr.enabled = false;
+            expect(model.scene).toBeNull();
+            expect(renderScene.models.includes(model)).toBe(false);
+            mr.enabled = true;
+            expect(mr.model).toBe(model);
+            expect(model.scene).toBe(renderScene);
+        }
+        const twice = [node.name, node.name];
+        finish('refresh-and-reenable', twice, twice, twice);
+        expect(getBaselineFrames()[3].membership!.events!.map((e) => [e.added, e.logical])).toEqual([
+            [false, false], [true, false], [false, false], [true, false],
+            [false, true], [true, true], [false, true], [true, true],
+        ]);
+
+        configureBaseline({ mode: BaselineMode.PERFORMANCE, idOf: () => { throw new Error('Unexpected ID lookup'); } });
+        beginBaselineFrame(4);
+        built.beforeFrame!(4);
+        capture();
+        endBaselineFrame();
+        const perf = getBaselineFrames()[0];
+        fs.writeFileSync(path.join(dir, 'performance.json'), JSON.stringify(perf));
+        expect(perf.membership).toEqual({ additions: 100, removals: 100 });
+        expect(perf.membership!.events).toBeUndefined();
+        expect(perf.counters.slice(0, 3)).toEqual([200, 200, 5000]);
+    } finally {
+        resetBaseline();
+        built.restore?.();
+    }
+    expect(getBaselineMode()).toBe(BaselineMode.OFF);
+}
+
 function runSteady (id: string): void {
     const outDir = outDirOrThrow();
     const rounds = envIntAllowZero('S1_S04_ROUNDS', 5);
@@ -418,7 +533,7 @@ function runSteady (id: string): void {
             for (let i = 0; i < frames.length; i++) {
                 rows.push({
                     scenario: id, kind: 'record-on', round, frame: i, frame_ms: frameMs[i],
-                    timers: frames[i].timers, counters: frames[i].counters,
+                    timers: frames[i].timers, counters: frames[i].counters, membership: frames[i].membership,
                 });
             }
             resetBaseline();
@@ -586,6 +701,10 @@ if (!SCENARIO) {
             resetBaseline();
         });
         test('run scenario', () => {
+            if (SCENARIO === 'P04-addremove' && process.env.S1_LOGICAL_DIAG === '1') {
+                runMembershipDiagnostic();
+                return;
+            }
             if (SCENARIO === 'P07') { runP07(); } else { runSteady(SCENARIO); }
         }, 60 * 60 * 1000);
     });

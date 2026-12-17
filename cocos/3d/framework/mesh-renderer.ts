@@ -45,6 +45,7 @@ import { isEnableEffect } from '../../rendering/define';
 import type { Model } from '../../render-scene/scene';
 import type { ReflectionProbeManager } from '../reflection-probe';
 import { getPipelineSceneData } from '../../rendering/pipeline-scene-data-utils';
+import { baselineBeginRefresh, baselineEndRefresh } from '../../render-baseline';
 
 const { ccclass, help, executeInEditMode, executionOrder, menu, visible, type,
     formerlySerializedAs, serializable, editable, disallowAnimation } = _decorator;
@@ -993,10 +994,16 @@ export class MeshRenderer extends ModelRenderer {
             return;
         }
         const renderScene = this._getRenderScene();
-        if (this._model.scene !== null) {
-            this._detachFromScene();
+        // Rebinding in the same scene keeps the renderer logically present throughout this call.
+        const previous = baselineBeginRefresh(this._model.scene === renderScene ? this._model : null);
+        try {
+            if (this._model.scene !== null) {
+                this._detachFromScene();
+            }
+            renderScene.addModel(this._model);
+        } finally {
+            baselineEndRefresh(previous);
         }
-        renderScene.addModel(this._model);
     }
 
     /**

@@ -246,12 +246,21 @@ export interface BaselineMergeRecord {
     worldX: number;
 }
 
+export interface BaselineMembership {
+    additions: number;
+    removals: number;
+    /** Ordered hooks, including same-scene refreshes. Only for correctness runs with an ID resolver. */
+    events?: { id: string; added: boolean; logical: boolean }[];
+}
+
 export interface BaselineFrameSample {
     frame: number;
     /** length == BaselineTimer.COUNT (ms) */
     timers: number[];
     /** length == BaselineCounter.COUNT (count / bytes) */
     counters: number[];
+    /** Separate from the fixed legacy counter slots. Absent in older samples. */
+    membership?: BaselineMembership;
     queries: BaselineQueryRecord[];
     merges: BaselineMergeRecord[];
     /** correctness mode only: ordered consumer queues with draws + final instancing batches */
@@ -285,6 +294,8 @@ let _viewOf: ((key: BaselineQueryKey) => string) | null = null;
 let _maxFrames = 1200;
 let _detailPerformance = true;
 let _frame = -1;
+let _membership: BaselineMembership | undefined;
+let _refreshingModel: unknown = null;
 const _timers = new Float64Array(BaselineTimer.COUNT);
 const _counters = new Float64Array(BaselineCounter.COUNT);
 let _queries: BaselineQueryRecord[] = [];
@@ -404,6 +415,8 @@ export function resetBaseline (): void {
     _maxFrames = 1200;
     _detailPerformance = true;
     _frame = -1;
+    _membership = undefined;
+    _refreshingModel = null;
     _timers.fill(0);
     _counters.fill(0);
     _queries = [];
@@ -442,6 +455,8 @@ export function isBaselineCorrectnessEnabled (): boolean {
 export function beginBaselineFrame (frame: number): void {
     if (_mode === BaselineMode.OFF) { return; }
     _frame = frame;
+    _membership = { additions: 0, removals: 0 };
+    if (isBaselineCorrectnessEnabled() && _idOf) { _membership.events = []; }
     _timers.fill(0);
     _counters.fill(0);
     _queries.length = 0;
@@ -465,11 +480,13 @@ export function endBaselineFrame (): void {
         frame: _frame,
         timers: Array.from(_timers),
         counters: Array.from(_counters),
+        membership: _membership,
         queries: correctness ? _queries.slice() : [],
         merges: correctness ? _merges.slice() : [],
         queues: correctness ? _queues.slice() : [],
         drawCalls: correctness ? _drawCalls.slice() : [],
     };
+    _membership = undefined;
     if (_frames.length < _maxFrames) {
         _frames.push(sample);
     }
@@ -512,6 +529,29 @@ export function baselineCount (counter: BaselineCounter, n = 1): void {
             return;
         }
         _counters[counter] += n;
+    }
+}
+
+/** Scope a MeshRenderer's synchronous refresh to that model only. Restore in finally. */
+export function baselineBeginRefresh (model: unknown): unknown {
+    const previous = _refreshingModel;
+    if (_membership) { _refreshingModel = model; }
+    return previous;
+}
+
+export function baselineEndRefresh (previous: unknown): void {
+    _refreshingModel = previous;
+}
+
+/** Observe successful hooks. Membership before the operation also covers objects present before capture. */
+export function baselineRecordMembership (model: unknown, wasPresent: boolean, present: boolean): void {
+    if (!_membership) { return; }
+    const logical = wasPresent !== present && model !== _refreshingModel;
+    if (logical) {
+        if (present) { ++_membership.additions; } else { ++_membership.removals; }
+    }
+    if (_membership.events && _idOf) {
+        _membership.events.push({ id: _idOf(model), added: present, logical });
     }
 }
 
