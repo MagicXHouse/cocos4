@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -42,6 +43,7 @@
 
 #include "core/TypedArray.h"
 #include "core/scene-graph/Node.h"
+#include "render-baseline/MembershipWindow.h"
 #include "renderer/core/PassUtils.h"
 #include "renderer/gfx-base/GFXBuffer.h"
 #include "renderer/gfx-base/GFXDef-common.h"
@@ -76,6 +78,7 @@ bool g_outOpen = false;
 uint32_t g_frame = 0;
 double g_timers[static_cast<size_t>(Timer::COUNT)] = {};
 double g_counters[static_cast<size_t>(Counter::COUNT)] = {};
+MembershipWindow g_membership;
 std::unordered_map<uint32_t, uint32_t> g_requestedBy;
 
 struct RequestOut {
@@ -407,6 +410,14 @@ void initOnce () {
         g_outOpen = g_out.is_open();
     }
     if (g_mode != 0 && !g_outOpen) g_mode = 0;
+    g_membership.reset(g_mode != 0, (g_mode & MODE_CORRECTNESS) != 0);
+}
+
+MembershipWindow::Key membershipKey(const scene::Model *model, const void *owner) {
+    const auto *node = model->getNode();
+    // A single transient token for the rebind handshake. Never retain a node or model across frames.
+    const auto token = node && !node->getUuid().empty() ? std::hash<std::string>{}(node->getUuid()) : 0;
+    return {model, owner, token};
 }
 
 uint64_t nowNs () {
@@ -466,10 +477,30 @@ void count (Counter counter, double n) {
     g_counters[static_cast<size_t>(counter)] += n;
 }
 
+void modelDestroying(const void *ptr) {
+    if (!isEnabled()) return;
+    const auto *model = static_cast<const scene::Model *>(ptr);
+    g_membership.destroying(membershipKey(model, model->getScene()));
+}
+
+void modelInitializing(const void *model, const void *owner) {
+    if (isEnabled()) g_membership.initializing(model, owner);
+}
+
+void recordMembership(const void *ptr, const void *owner, bool added, bool wasPresent) {
+    if (!isEnabled()) return;
+    const auto *model = static_cast<const scene::Model *>(ptr);
+    const bool present = model->getScene() == owner;
+    const auto *node = model->getNode();
+    g_membership.record(membershipKey(model, owner), added, wasPresent != present,
+                        (g_mode & MODE_CORRECTNESS) && node ? node->getName().c_str() : "<unnamed>");
+}
+
 void beginFrame (uint32_t frame) {
     initOnce();
     if (g_mode == 0) return;
     g_frame = frame;
+    g_membership.beginFrame(frame);
     for (auto &t : g_timers) t = 0.0;
     for (auto &c : g_counters) c = 0.0;
     g_queries.clear();
@@ -489,6 +520,9 @@ void beginFrame (uint32_t frame) {
 void endFrame () {
     if (g_mode == 0 || !g_outOpen) return;
 
+    const auto membership = g_membership.endFrame();
+    count(Counter::Registrations, membership.registrations);
+    count(Counter::Removals, membership.removalHooks);
     const bool correctness = (g_mode & MODE_CORRECTNESS) != 0;
     std::ostringstream os;
     os << "{\"frame\":" << g_frame << ",\"timers\":[";
@@ -501,7 +535,20 @@ void endFrame () {
         if (i) os << ',';
         os << g_counters[i];
     }
-    os << "],\"queries\":[";
+    os << "],\"membership\":{\"additions\":" << membership.additions
+       << ",\"removals\":" << membership.removals << ",\"valid\":" << (membership.valid ? "true" : "false");
+    if (correctness) {
+        os << ",\"events\":[";
+        for (size_t i = 0; i < membership.events.size(); ++i) {
+            const auto &event = membership.events[i];
+            if (i) os << ',';
+            os << "{\"id\":\"" << jsonEscape(event.id) << "\",\"added\":" << (event.added ? "true" : "false")
+               << ",\"logical\":" << (event.logical ? "true" : "false")
+               << ",\"beforeBegin\":" << (event.beforeBegin ? "true" : "false") << '}';
+        }
+        os << ']';
+    }
+    os << "},\"queries\":[";
     if (correctness) {
         for (size_t i = 0; i < g_queries.size(); ++i) {
             const auto &q = g_queries[i];

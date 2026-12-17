@@ -84,6 +84,7 @@ Model::~Model() = default;
 
 void Model::initialize() {
     if (_inited) return;
+    render::baseline::modelInitializing(this, _scene);
     _receiveShadow = true;
     _castShadow = false;
     _enabled = true;
@@ -94,6 +95,7 @@ void Model::initialize() {
 }
 
 void Model::destroy() {
+    render::baseline::modelDestroying(this);
     for (SubModel *subModel : _subModels) {
         CC_SAFE_DESTROY(subModel);
     }

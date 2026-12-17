@@ -90,6 +90,9 @@ uint64_t timeStart();
 uint64_t detailTimeStart();
 void timeEnd(Timer slot, uint64_t start);
 void count(Counter counter, double n = 1.0);
+void modelDestroying(const void *model);
+void modelInitializing(const void *model, const void *scene);
+void recordMembership(const void *model, const void *scene, bool added, bool wasPresent);
 void beginFrame(uint32_t frame);
 void endFrame();
 void requestQuery(uint32_t resultId);
@@ -112,6 +115,9 @@ inline uint64_t timeStart() { return 0; }
 inline uint64_t detailTimeStart() { return 0; }
 inline void timeEnd(Timer /*slot*/, uint64_t /*start*/) {}
 inline void count(Counter /*counter*/, double /*n*/ = 1.0) {}
+inline void modelDestroying(const void *) {}
+inline void modelInitializing(const void *, const void *) {}
+inline void recordMembership(const void *, const void *, bool, bool) {}
 inline void beginFrame(uint32_t /*frame*/) {}
 inline void endFrame() {}
 inline void requestQuery(uint32_t /*resultId*/) {}

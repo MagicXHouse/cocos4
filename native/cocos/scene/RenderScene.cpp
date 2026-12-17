@@ -350,9 +350,10 @@ void RenderScene::removeRangedDirLights() {
 }
 
 void RenderScene::addModel(Model *model) {
+    const bool wasPresent = model->getScene() == this;
     model->attachToScene(this);
     _models.emplace_back(model);
-    render::baseline::count(render::baseline::Counter::Registrations, 1.0);
+    render::baseline::recordMembership(model, this, true, wasPresent);
     if (_octree && _octree->isEnabled()) {
         _octree->insert(model);
     }
@@ -365,22 +366,24 @@ void RenderScene::removeModel(Model *model) {
             _octree->remove(*iter);
         }
         _lodStateCache->removeModel(model);
+        const bool wasPresent = model->getScene() == this;
         model->detachFromScene();
+        render::baseline::recordMembership(model, this, false, wasPresent);
         _models.erase(iter);
-        render::baseline::count(render::baseline::Counter::Removals, 1.0);
     } else {
         CC_LOG_WARNING("Try to remove invalid model.");
     }
 }
 
 void RenderScene::removeModels() {
-    render::baseline::count(render::baseline::Counter::Removals, static_cast<double>(_models.size()));
     for (const auto &model : _models) {
         if (_octree && _octree->isEnabled()) {
             _octree->remove(model);
         }
         _lodStateCache->removeModel(model);
+        const bool wasPresent = model->getScene() == this;
         model->detachFromScene();
+        render::baseline::recordMembership(model.get(), this, false, wasPresent);
         CC_SAFE_DESTROY(model);
     }
     _models.clear();
