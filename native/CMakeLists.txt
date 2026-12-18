@@ -1691,6 +1691,8 @@ if(USE_RENDER_INSTANCE_TABLE)
     cocos_source_files(
         cocos/scene/instance-table/InstanceTable.h
         NO_UBUILD cocos/scene/instance-table/InstanceTable.cpp
+        cocos/scene/instance-table/InstanceTableStartup.h
+        NO_UBUILD cocos/scene/instance-table/InstanceTableStartup.cpp
     )
 endif()
 
