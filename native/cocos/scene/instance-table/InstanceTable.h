@@ -78,6 +78,8 @@ public:
     // A complete point write sets Initialized. Identity and owner stay fixed.
     [[nodiscard]] bool write(Handle handle, const Data &data) noexcept;
     [[nodiscard]] bool erase(Handle handle) noexcept;
+    // Compare the borrowed pointer by value. A mismatch never consumes a version.
+    [[nodiscard]] bool eraseIfOwner(Handle handle, const void *expectedOwner) noexcept;
     // Clear preserves storage and slot history. Close permanently releases both.
     [[nodiscard]] bool clear() noexcept;
     [[nodiscard]] bool close() noexcept;
@@ -116,6 +118,7 @@ private:
     static_assert(sizeof(Slot) == 12);
 
     uint32_t resolve(Handle handle) const noexcept;
+    bool eraseResolved(uint32_t row) noexcept;
     bool ensureVersionAvailable() noexcept;
     bool preparing(const Preparation &work) const noexcept;
     bool reading(const ReadTicket &ticket) const noexcept;

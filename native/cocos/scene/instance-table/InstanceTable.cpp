@@ -164,9 +164,25 @@ bool InstanceTable::erase(Handle handle) noexcept {
         return false;
     }
     const uint32_t row = resolve(handle);
-    if (row == INVALID || !ensureVersionAvailable()) {
+    return row != INVALID && eraseResolved(row);
+}
+
+bool InstanceTable::eraseIfOwner(Handle handle, const void *expectedOwner) noexcept {
+    if (isBusy()) {
         return false;
     }
+    const uint32_t row = resolve(handle);
+    if (row == INVALID || _owners[row] != expectedOwner) {
+        return false;
+    }
+    return eraseResolved(row);
+}
+
+bool InstanceTable::eraseResolved(uint32_t row) noexcept {
+    if (!ensureVersionAvailable()) {
+        return false;
+    }
+    const uint32_t slot = _rowToSlot[row];
     ++_structureVersion;
     if (row != _rowToSlot.size() - 1) {
         _rowToSlot[row] = _rowToSlot.back();
@@ -183,7 +199,7 @@ bool InstanceTable::erase(Handle handle) noexcept {
     _layers.pop_back();
     _visFlags.pop_back();
     _states.pop_back();
-    _slots[handle.slot].release(handle.slot, _freeHead);
+    _slots[slot].release(slot, _freeHead);
     return true;
 }
 
