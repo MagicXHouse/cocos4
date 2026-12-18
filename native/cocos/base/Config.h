@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include "RenderInstanceTableConfig.h"
+
 /** Support PNG or not. If your application don't use png format picture, you can undefine this macro to save package size.
 */
 #ifndef CC_USE_PNG

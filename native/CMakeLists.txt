@@ -39,6 +39,7 @@ cc_set_if_undefined(USE_JOB_SYSTEM_TBB       OFF)
 cc_set_if_undefined(USE_PHYSICS_PHYSX        OFF)
 cc_set_if_undefined(USE_BOX2D_JSB            OFF)
 cc_set_if_undefined(USE_MODULES              OFF)
+cc_set_if_undefined(USE_RENDER_INSTANCE_TABLE OFF)
 cc_set_if_undefined(USE_XR                   OFF)
 cc_set_if_undefined(USE_SERVER_MODE          OFF)
 cc_set_if_undefined(USE_AR_MODULE            OFF)
@@ -210,6 +211,7 @@ cc_inspect_values(
     BUILTIN_COCOS_X_PATH
     USE_BUILTIN_EXTERNAL
     USE_MODULES
+    USE_RENDER_INSTANCE_TABLE
     CC_USE_METAL
     CC_USE_GLES3
     CC_USE_GLES2
@@ -1684,6 +1686,13 @@ cocos_source_files(
                  cocos/scene/PostSettings.h
                  cocos/scene/PostSettings.cpp
 )
+
+if(USE_RENDER_INSTANCE_TABLE)
+    cocos_source_files(
+        cocos/scene/instance-table/InstanceTable.h
+        NO_UBUILD cocos/scene/instance-table/InstanceTable.cpp
+    )
+endif()
 
 ##### primitive
 cocos_source_files(
@@ -3416,6 +3425,37 @@ endif()
 
 ################################# cc_apply_definations ###################################
 function(cc_apply_definations target)
+    # VS shares C and C++ project defaults. Apply the switch to actual C++ items
+    # after source selection so that C, RC and ordinary unity groups are unchanged.
+    set(table_config "${CWD}/cocos/base/RenderInstanceTableConfig.h")
+    if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+        set(table_rules "${CMAKE_CURRENT_BINARY_DIR}/RenderInstanceTable.targets")
+        set(table_enabled 0)
+        if(USE_RENDER_INSTANCE_TABLE)
+            set(table_enabled 1)
+        endif()
+        file(CONFIGURE OUTPUT "${table_rules}" CONTENT [=[
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="CocosRenderInstanceTable" BeforeTargets="ClCompile">
+    <ItemGroup>
+      <ClCompile Condition="'%(ClCompile.CompileAs)' == 'CompileAsCpp' Or
+          ('%(ClCompile.CompileAs)' != 'CompileAsC' And '%(ClCompile.Extension)' != '.c')">
+        <PreprocessorDefinitions>%(ClCompile.PreprocessorDefinitions);CC_USE_RENDER_INSTANCE_TABLE=@table_enabled@</PreprocessorDefinitions>
+        <ForcedIncludeFiles>%(ClCompile.ForcedIncludeFiles);@table_config@</ForcedIncludeFiles>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
+</Project>
+]=] @ONLY)
+        target_link_libraries(${target} PUBLIC "${table_rules}")
+    else()
+        target_compile_definitions(${target} PUBLIC
+            $<$<COMPILE_LANGUAGE:CXX>:CC_USE_RENDER_INSTANCE_TABLE=$<BOOL:${USE_RENDER_INSTANCE_TABLE}>>
+        )
+        if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+            target_compile_options(${target} PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:/FI${table_config}>")
+        endif()
+    endif()
     target_compile_definitions(${target} PUBLIC
         $<IF:$<BOOL:${USE_VIDEO}>,CC_USE_VIDEO=1,CC_USE_VIDEO=0>
         $<IF:$<BOOL:${USE_WEBVIEW}>,CC_USE_WEBVIEW=1,CC_USE_WEBVIEW=0>
