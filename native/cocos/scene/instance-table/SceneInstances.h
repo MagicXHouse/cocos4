@@ -52,6 +52,10 @@ public:
     Kind kind(size_t i) const noexcept;
     InstanceTable::Handle handle(size_t i) const noexcept;
     bool contains(InstanceTable::Handle h) const noexcept;
+    Metrics metrics() const noexcept;
+    // Per batchFrustumCulling invocation, not a frame number or a result index.
+    // All borrows end inside this call, before any existing culling code is entered.
+    static bool sample(const RenderScene &scene, bool reuse = false) noexcept;
 
     // No member of the original scene is needed to unwind after a failure.
     class Mutation final {
@@ -84,6 +88,7 @@ private:
     static Kind classify(const InstanceBuild &build, Model *model) noexcept;
     bool revoke(Model *model, size_t i, const Registration *expected) noexcept;
     bool consistent(size_t count) const noexcept;
+    bool verify(const RenderScene &scene, const InstanceTable::ReadTicket &ticket, uint32_t count) noexcept;
     const uint64_t _lifetime;
     uint64_t _tableId{};
     InstanceTable _table;

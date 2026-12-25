@@ -235,6 +235,16 @@ bool InstanceTable::close() noexcept {
     return true;
 }
 
+const void *InstanceTable::nextOwner(const Preparation &work) const noexcept {
+    return preparing(work) && work._nextRow < work._rowCount ? _owners[work._nextRow] : nullptr;
+}
+
+uint64_t InstanceTable::capacityBytes() const noexcept {
+    return sizeof(Slot) * _slots.capacity() + sizeof(uint32_t) * _rowToSlot.capacity() +
+           sizeof(const void *) * _owners.capacity() + sizeof(Bounds6) * _bounds.capacity() +
+           sizeof(uint32_t) * (_layers.capacity() + _visFlags.capacity()) + _states.capacity();
+}
+
 bool InstanceTable::beginPrepare(Preparation &work) noexcept {
     if (isBusy() || !isUsable() || work._tableId != 0) {
         return false;
@@ -330,6 +340,10 @@ bool InstanceTable::readRows(const ReadTicket &ticket, uint32_t first, uint32_t 
         out[i] = {_owners[row], {_bounds[row], _layers[row], _visFlags[row], _states[row]}};
     }
     return true;
+}
+
+bool InstanceTable::readHandle(const ReadTicket &ticket, Handle handle, ReadRow &out) const noexcept {
+    return reading(ticket) && readRows(ticket, resolve(handle), 1, &out);
 }
 
 bool InstanceTable::endRead(const ReadTicket &ticket) noexcept {

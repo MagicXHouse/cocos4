@@ -12,6 +12,7 @@
 #include "cocos/scene/RangedDirectionalLight.h"
 #include "cocos/scene/ReflectionProbe.h"
 #include "cocos/scene/RenderScene.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "cocos/scene/Skybox.h"
 #include "cocos/scene/SphereLight.h"
 #include "cocos/scene/SpotLight.h"
@@ -367,6 +368,9 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
 
     for (const auto& [scene, queries] : frustumCullings) {
         CC_ENSURES(scene);
+#if CC_USE_RENDER_INSTANCE_TABLE
+        bool sampled = false;
+#endif
         for (const auto& [key, frustomCulledResultID] : queries.resultIndex) {
             CC_EXPECTS(key.camera);
             CC_EXPECTS(key.camera->getScene() == nullptr || key.camera->getScene() == scene);
@@ -384,6 +388,15 @@ void SceneCulling::batchFrustumCulling(const NativePipeline& ppl) {
                     static_cast<uint32_t>(scene->getModels().size()), &camera, light, level, bCastShadow, probe);
             };
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+            if (scene::SceneInstances::active()) {
+                if (!probe && !light && !bCastShadow && !bProbePass) {
+                    sampled = scene::SceneInstances::sample(*scene, sampled);
+                } else {
+                    sampled = false;
+                }
+            }
+#endif
             if (probe) {
                 sceneCulling(
                     skyboxModel,

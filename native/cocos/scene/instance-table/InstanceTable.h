@@ -89,6 +89,9 @@ public:
 
     // Submit dense rows exactly once in order. An invalid row or early finish
     // aborts this attempt. An unavailable source must explicitly abort.
+    // Only the next owner of a live preparation may be sampled.
+    [[nodiscard]] const void *nextOwner(const Preparation &work) const noexcept;
+    [[nodiscard]] uint64_t capacityBytes() const noexcept;
     [[nodiscard]] bool beginPrepare(Preparation &work) noexcept;
     [[nodiscard]] bool prepareRow(Preparation &work, uint32_t row, const void *owner, const Data &data) noexcept;
     [[nodiscard]] bool abortPrepare(Preparation &work) noexcept;
@@ -97,6 +100,7 @@ public:
     // Copy a checked range into caller storage. End the borrow before any
     // external call or destruction. Row indices and owner borrows expire then.
     [[nodiscard]] bool readRows(const ReadTicket &ticket, uint32_t first, uint32_t count, ReadRow *out) const noexcept;
+    [[nodiscard]] bool readHandle(const ReadTicket &ticket, Handle handle, ReadRow &out) const noexcept;
     [[nodiscard]] bool endRead(const ReadTicket &ticket) noexcept;
 
 private:

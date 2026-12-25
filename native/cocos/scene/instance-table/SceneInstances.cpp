@@ -144,6 +144,103 @@ bool SceneInstances::contains(InstanceTable::Handle h) const noexcept {
     return active() && !_closed && _table.contains(h);
 }
 
+SceneInstances::Metrics SceneInstances::metrics() const noexcept {
+    auto result = _stats;
+    result.columnsCapacity = _table.capacityBytes();
+    result.activeBytes = 9ULL * _keys.size() + (sizeof(void *) + 49ULL) * (_stats.commits - _stats.revocations);
+    result.indexCapacity = sizeof(Key) * _keys.capacity() + _kinds.capacity() + sizeof(_tableId);
+    return result;
+}
+
+bool SceneInstances::verify(const RenderScene &scene, const InstanceTable::ReadTicket &ticket, uint32_t count) noexcept {
+    // Traverse the old order independently. A handle must select the corresponding
+    // owner even if the last dense row was moved to fill the gap.
+    uint32_t matched = 0;
+    const auto &models = scene.getModels();
+    for (size_t i = 0; i < models.size(); ++i) {
+        if (_kinds[i] != Kind::Static) {
+            if (_keys[i].slot != UINT32_MAX || _keys[i].generation || _kinds[i] == Kind::Unknown ||
+                _kinds[i] == Kind::Revoked) return false;
+            continue;
+        }
+        InstanceTable::ReadRow copy;
+        const Model *m = models[i].get();
+        if (!m || !_table.readHandle(ticket, handle(i), copy) || copy.owner != m) return false;
+        _stats.copied += sizeof(copy);
+        const auto &data = copy.data;
+        const auto *box = m->getWorldBounds();
+        const auto *node = m->getNode();
+        if ((data.state & InstanceTable::Initialized) == 0 ||
+            bool(data.state & InstanceTable::HasNode) != (node != nullptr) ||
+            bool(data.state & InstanceTable::HasBounds) != (box != nullptr) ||
+            bool(data.state & InstanceTable::Enabled) != m->isEnabled() ||
+            bool(data.state & InstanceTable::CastShadow) != m->isCastShadow() ||
+            data.visFlags != static_cast<uint32_t>(m->getVisFlags()) ||
+            data.layer != (node ? node->getLayer() : 0U)) return false;
+        const auto &b = data.bounds;
+        const Vec3 center = box ? box->getCenter() : Vec3::ZERO;
+        const Vec3 half = box ? box->getHalfExtents() : Vec3::ZERO;
+        if (b.centerX != center.x || b.centerY != center.y || b.centerZ != center.z ||
+            b.halfX != half.x || b.halfY != half.y || b.halfZ != half.z) return false;
+        ++matched;
+    }
+    return matched == count;
+}
+
+bool SceneInstances::sample(const RenderScene &scene, bool reuse) noexcept {
+    if (!active()) return false;
+    auto *state = scene._instances;
+    if (!state || inFlight || editing || !state->consistent(scene.getModels().size()) ||
+        (scene.getOctree() && scene.getOctree()->isEnabled())) {
+        stop();
+        return false;
+    }
+    auto &stats = state->_stats;
+    ++stats.requests;
+    if (reuse) return true;
+    auto &table = state->_table;
+    InstanceTable::Preparation work;
+    auto failed = [&stats]() {
+        ++stats.failures;
+        stop();
+        return false;
+    };
+    if (!table.beginPrepare(work)) return failed();
+    for (uint32_t row = 0; row < work.rowCount(); ++row) {
+        const auto *model = static_cast<const Model *>(table.nextOwner(work));
+        if (!model) {
+            (void)table.abortPrepare(work);
+            return failed();
+        }
+        ++stats.inspected;
+        InstanceTable::Data data{};
+        if (const auto *bounds = model->getWorldBounds()) {
+            const auto &c = bounds->center;
+            const auto &h = bounds->halfExtents;
+            data.bounds = {c.x, c.y, c.z, h.x, h.y, h.z};
+            data.state |= InstanceTable::HasBounds;
+        }
+        if (const auto *node = model->getNode()) {
+            data.state |= InstanceTable::HasNode;
+            data.layer = node->getLayer();
+        }
+        if (model->isEnabled()) data.state |= InstanceTable::Enabled;
+        if (model->isCastShadow()) data.state |= InstanceTable::CastShadow;
+        data.visFlags = static_cast<uint32_t>(model->getVisFlags());
+        const auto before = work.bytesWritten();
+        if (!table.prepareRow(work, row, model, data)) return failed();
+        stats.bytes += work.bytesWritten() - before;
+        stats.changed += work.bytesWritten() != before;
+    }
+    const auto ticket = table.publishAndRead(work);
+    if (!ticket.tableId) return failed();
+    const bool valid = instanceTableStartup::status().state != instanceTableStartup::State::Verify ||
+                       state->verify(scene, ticket, work.rowCount());
+    if (!table.endRead(ticket) || !valid) return failed();
+    ++stats.batches;
+    return true;
+}
+
 bool SceneInstances::revoke(Model *model, size_t i, const Registration *expected) noexcept {
     const auto h = handle(i);
     if (expected && (expected->lifetime != _lifetime || !equalHandle(expected->handle, h))) return false;
