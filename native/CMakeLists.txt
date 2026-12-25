@@ -1693,6 +1693,8 @@ if(USE_RENDER_INSTANCE_TABLE)
         NO_UBUILD cocos/scene/instance-table/InstanceTable.cpp
         cocos/scene/instance-table/InstanceTableStartup.h
         NO_UBUILD cocos/scene/instance-table/InstanceTableStartup.cpp
+        cocos/scene/instance-table/SceneInstances.h
+        NO_UBUILD cocos/scene/instance-table/SceneInstances.cpp
     )
 endif()
 

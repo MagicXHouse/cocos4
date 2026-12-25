@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "scene/SubModel.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "core/Root.h"
 #include "core/platform/Debug.h"
 #include "pipeline/Define.h"
@@ -129,6 +130,9 @@ Pass *SubModel::getPass(uint32_t index) const {
 }
 
 void SubModel::initialize(RenderingSubMesh *subMesh, const SharedPassArray &pPasses, const ccstd::vector<IMacroPatch> &patches) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    if (_owner) invalidateGeometry();
+#endif
     _device = Root::getInstance()->getDevice();
     CC_ASSERT(!pPasses->empty());
     gfx::DescriptorSetInfo dsInfo;
@@ -156,7 +160,20 @@ void SubModel::initialize(RenderingSubMesh *subMesh, const SharedPassArray &pPas
     _priority = pipeline::RenderPriority::DEFAULT;
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+void SubModel::invalidateGeometry() {
+    if (SceneInstances::active()) SceneInstances::stop();
+}
+
 void SubModel::destroy() {
+    if (_owner) invalidateGeometry();
+    destroyImpl();
+}
+
+void SubModel::destroyImpl() {
+#else
+void SubModel::destroy() {
+#endif
     CC_SAFE_DESTROY_NULL(_descriptorSet);
     CC_SAFE_DESTROY_NULL(_inputAssembler);
     CC_SAFE_DESTROY_NULL(_worldBoundDescriptorSet);
@@ -318,6 +335,9 @@ void SubModel::flushPassInfo() {
 }
 
 void SubModel::setSubMesh(RenderingSubMesh *subMesh) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    if (_owner) invalidateGeometry();
+#endif
     const auto &passes = *_passes;
     _inputAssembler->destroy();
     _inputAssembler->initialize(subMesh->getIaInfo());

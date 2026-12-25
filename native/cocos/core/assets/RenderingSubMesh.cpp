@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "core/assets/RenderingSubMesh.h"
+#include "scene/instance-table/SceneInstances.h"
 #include <cstdint>
 #include "3d/assets/Mesh.h"
 #include "3d/misc/Buffer.h"
@@ -75,7 +76,11 @@ RenderingSubMesh::RenderingSubMesh(const gfx::BufferList &vertexBuffers,
 }
 
 RenderingSubMesh::~RenderingSubMesh() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    releaseBuffers();
+#else
     destroy();
+#endif
 }
 
 const IGeometricInfo &RenderingSubMesh::getGeometricInfo() {
@@ -266,7 +271,20 @@ void RenderingSubMesh::enableVertexIdChannel(gfx::Device *device) {
     };
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+void RenderingSubMesh::invalidateBuiltGeometry() const noexcept {
+    if (scene::SceneInstances::active() && _mesh) scene::SceneInstances::stop();
+}
+
 bool RenderingSubMesh::destroy() {
+    invalidateBuiltGeometry();
+    return releaseBuffers();
+}
+
+bool RenderingSubMesh::releaseBuffers() {
+#else
+bool RenderingSubMesh::destroy() {
+#endif
     _vertexBuffers.clear();
     _indexBuffer = nullptr;
     _indirectBuffer = nullptr;

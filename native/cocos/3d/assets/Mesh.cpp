@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "3d/assets/Mesh.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "3d/assets/Morph.h"
 #include "3d/assets/Skeleton.h"
 #include "3d/misc/BufferBlob.h"
@@ -394,7 +395,16 @@ ccstd::any Mesh::getNativeAsset() const {
     return _data; //cjh FIXME: need copy? could be _data pointer?
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+void Mesh::invalidateBuiltGeometry() const noexcept {
+    if (scene::SceneInstances::active() && _initialized) scene::SceneInstances::stop();
+}
+#endif
+
 void Mesh::setNativeAsset(const ccstd::any &obj) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    invalidateBuiltGeometry();
+#endif
     auto *p = ccstd::any_cast<ArrayBuffer *>(obj);
     if (p != nullptr) {
         _data = Uint8Array(p);
@@ -614,6 +624,9 @@ void Mesh::initialize() {
 }
 
 void Mesh::destroyRenderingMesh() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    invalidateBuiltGeometry();
+#endif
     if (!_renderingSubMeshes.empty()) {
         for (auto &submesh : _renderingSubMeshes) {
             submesh->destroy();

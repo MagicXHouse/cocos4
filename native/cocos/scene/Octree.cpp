@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "Octree.h"
+#include "scene/instance-table/SceneInstances.h"
 #include <future>
 #include <utility>
 #include "scene/Camera.h"
@@ -32,6 +33,9 @@ namespace cc {
 namespace scene {
 
 void OctreeInfo::setEnabled(bool val) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    SceneInstances::checkTree(val);
+#endif
     if (_enabled == val) {
         return;
     }
@@ -317,6 +321,9 @@ void Octree::initialize(const OctreeInfo &info) {
 }
 
 void Octree::setEnabled(bool val) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    SceneInstances::checkTree(val);
+#endif
     if (_enabled == val) {
         return;
     }

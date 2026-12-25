@@ -39,6 +39,7 @@
 #include "renderer/pipeline/PipelineSceneData.h"
 #include "renderer/pipeline/custom/RenderInterfaceTypes.h"
 #include "scene/Model.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "scene/Pass.h"
 #include "scene/ReflectionProbe.h"
 #include "scene/ReflectionProbeManager.h"
@@ -94,10 +95,29 @@ void Model::initialize() {
     _reflectionProbeType = scene::UseReflectionProbeType::NONE;
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+void Model::externalSceneWrite() noexcept {
+    if (SceneInstances::active()) SceneInstances::stop();
+}
+#endif
+
+#if CC_USE_RENDER_INSTANCE_TABLE
 void Model::destroy() {
+    if (SceneInstances::active()) SceneInstances::stop();
+    destroyImpl();
+}
+
+void Model::destroyImpl() {
+#else
+void Model::destroy() {
+#endif
     render::baseline::modelDestroying(this);
     for (SubModel *subModel : _subModels) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        if (subModel) subModel->destroyImpl();
+#else
         CC_SAFE_DESTROY(subModel);
+#endif
     }
     _subModels.clear();
 

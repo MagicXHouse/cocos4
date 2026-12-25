@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "core/scene-graph/Scene.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "core/scene-graph/SceneGlobals.h"
 // #include "core/Director.h"
 #include "core/Root.h"
@@ -97,6 +98,9 @@ void Scene::onBatchCreated(bool dontSyncChildPrefab) {
 }
 
 bool Scene::destroy() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    if (_renderScene) scene::SceneInstances::interrupt(_renderScene.get());
+#endif
     bool success = Super::destroy();
     if (success) {
         for (auto &child : _children) {

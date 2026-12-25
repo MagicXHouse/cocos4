@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "scene/RenderScene.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "scene/Camera.h"
 
 #include <utility>
@@ -114,14 +115,24 @@ private:
 
 RenderScene::RenderScene() = default;
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+RenderScene::~RenderScene() { SceneInstances::dispose(*this); }
+#else
 RenderScene::~RenderScene() = default;
+#endif
 
 void RenderScene::activate() {
     const auto *sceneData = Root::getInstance()->getPipeline()->getPipelineSceneData();
+#if CC_USE_RENDER_INSTANCE_TABLE
+    if (SceneInstances::active()) SceneInstances::checkTree(sceneData->getOctree() && sceneData->getOctree()->isEnabled());
+#endif
     _octree = sceneData->getOctree();
 }
 
 bool RenderScene::initialize(const IRenderSceneInfo &info) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    if (_instances && SceneInstances::active()) SceneInstances::stop();
+#endif
     _name = info.name;
     _lodStateCache = ccnew LodStateCache(this);
     return true;
@@ -203,6 +214,9 @@ void RenderScene::update(uint32_t stamp) {
 }
 
 void RenderScene::destroy() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    SceneInstances::close(*this);
+#endif
     removeCameras();
     removeSphereLights();
     removeSpotLights();
@@ -349,17 +363,36 @@ void RenderScene::removeRangedDirLights() {
     _rangedDirLights.clear();
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+void RenderScene::addModel(Model *model) { addModelImpl(model, nullptr); }
+void RenderScene::addModelImpl(Model *model, InstanceAction *action) {
+    SceneInstances::Mutation change(*this, model, action, true);
+#else
 void RenderScene::addModel(Model *model) {
+#endif
     const bool wasPresent = model->getScene() == this;
+#if CC_USE_RENDER_INSTANCE_TABLE
+    model->attachFromList(this);
+#else
     model->attachToScene(this);
+#endif
     _models.emplace_back(model);
     render::baseline::recordMembership(model, this, true, wasPresent);
     if (_octree && _octree->isEnabled()) {
         _octree->insert(model);
     }
+#if CC_USE_RENDER_INSTANCE_TABLE
+    change.added(*this, model);
+#endif
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+void RenderScene::removeModel(Model *model) { removeModelImpl(model, nullptr); }
+void RenderScene::removeModelImpl(Model *model, InstanceAction *action) {
+    SceneInstances::Mutation change(*this, model, action, false);
+#else
 void RenderScene::removeModel(Model *model) {
+#endif
     auto iter = std::find(_models.begin(), _models.end(), model);
     if (iter != _models.end()) {
         if (_octree && _octree->isEnabled()) {
@@ -367,24 +400,46 @@ void RenderScene::removeModel(Model *model) {
         }
         _lodStateCache->removeModel(model);
         const bool wasPresent = model->getScene() == this;
+#if CC_USE_RENDER_INSTANCE_TABLE
+        change.removing(*this, model, static_cast<size_t>(iter - _models.begin()));
+        model->detachFromList();
+#else
         model->detachFromScene();
+#endif
         render::baseline::recordMembership(model, this, false, wasPresent);
         _models.erase(iter);
+#if CC_USE_RENDER_INSTANCE_TABLE
+        change.removed(*this);
+#endif
     } else {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        change.missed();
+#endif
         CC_LOG_WARNING("Try to remove invalid model.");
     }
 }
 
 void RenderScene::removeModels() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    SceneInstances::close(*this);
+#endif
     for (const auto &model : _models) {
         if (_octree && _octree->isEnabled()) {
             _octree->remove(model);
         }
         _lodStateCache->removeModel(model);
         const bool wasPresent = model->getScene() == this;
+#if CC_USE_RENDER_INSTANCE_TABLE
+        model->detachFromList();
+#else
         model->detachFromScene();
+#endif
         render::baseline::recordMembership(model.get(), this, false, wasPresent);
+#if CC_USE_RENDER_INSTANCE_TABLE
+        if (model) SceneInstances::destroyForClear(model.get());
+#else
         CC_SAFE_DESTROY(model);
+#endif
     }
     _models.clear();
 }

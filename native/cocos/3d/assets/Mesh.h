@@ -35,6 +35,9 @@
 #include "renderer/gfx-base/GFXDef.h"
 
 namespace cc {
+#if CC_USE_RENDER_INSTANCE_TABLE
+namespace scene { class SceneInstances; }
+#endif
 
 class Skeleton;
 class RenderingSubMesh;
@@ -234,6 +237,9 @@ public:
     void setNativeAsset(const ccstd::any &obj) override;
 
     void setAssetData(ArrayBuffer *data) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        invalidateBuiltGeometry();
+#endif
         _data = Uint8Array(data);
     }
 
@@ -271,6 +277,9 @@ public:
     }
 
     inline void setStruct(const IStruct &input) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        invalidateBuiltGeometry();
+#endif
         _struct = input;
     }
 
@@ -279,6 +288,9 @@ public:
     }
 
     inline void setData(const Uint8Array &data) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        invalidateBuiltGeometry();
+#endif
         _data = data;
     }
 
@@ -493,6 +505,10 @@ private:
     JointBufferIndicesType _jointBufferIndices;
 
     friend class MeshDeserializer;
+#if CC_USE_RENDER_INSTANCE_TABLE
+    friend class scene::SceneInstances;
+    void invalidateBuiltGeometry() const noexcept;
+#endif
 
     CC_DISALLOW_COPY_MOVE_ASSIGN(Mesh);
 };

@@ -26,6 +26,7 @@
 
 #include <cocos/scene/raytracing/RayTracing.h>
 #include "base/Macros.h"
+#include "base/RenderInstanceTableConfig.h"
 #include "base/Ptr.h"
 #include "base/RefCounted.h"
 #include "base/std/container/string.h"
@@ -39,6 +40,10 @@ class BakedSkinningModel;
 
 namespace scene {
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+class SceneInstances;
+class InstanceAction;
+#endif
 class Model;
 class Camera;
 class Octree;
@@ -127,6 +132,13 @@ public:
     inline const ccstd::vector<DrawBatch2D *> &getBatches() const { return _batches; }
 
 private:
+#if CC_USE_RENDER_INSTANCE_TABLE
+    friend class SceneInstances;
+    friend class InstanceAction;
+    SceneInstances *_instances{nullptr};
+    void addModelImpl(Model *model, InstanceAction *action);
+    void removeModelImpl(Model *model, InstanceAction *action);
+#endif
     ccstd::string _name;
     uint64_t _modelId{0};
     IntrusivePtr<DirectionalLight> _mainLight;

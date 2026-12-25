@@ -27,6 +27,7 @@
 #include <cmath>
 #include <tuple>
 #include "base/Ptr.h"
+#include "base/RenderInstanceTableConfig.h"
 #include "base/RefCounted.h"
 #include "core/TypedArray.h"
 #include "core/assets/RenderingSubMesh.h"
@@ -152,10 +153,22 @@ public:
     void updateReflectionProbeBlendCubemap(TextureCube *texture);
 
     inline void attachToScene(RenderScene *scene) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        externalSceneWrite();
+        attachFromList(scene);
+#else
         _scene = scene;
         _localDataUpdated = true;
+#endif
     }
-    inline void detachFromScene() { _scene = nullptr; };
+    inline void detachFromScene() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        externalSceneWrite();
+        detachFromList();
+#else
+        _scene = nullptr;
+#endif
+    }
     inline void setCastShadow(bool value) { _castShadow = value; }
     inline void setEnabled(bool value) { _enabled = value; }
     inline void setLocalBuffer(gfx::Buffer *buffer) { _localBuffer = buffer; }
@@ -178,6 +191,9 @@ public:
     }
     inline void setOctreeNode(OctreeNode *node) { _octreeNode = node; }
     inline void setScene(RenderScene *scene) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        externalSceneWrite();
+#endif
         _scene = scene;
         if (scene) _localDataUpdated = true;
     }
@@ -309,6 +325,17 @@ protected:
     Float32Array _localSHData;
 
 private:
+#if CC_USE_RENDER_INSTANCE_TABLE
+    friend class RenderScene;
+    friend class SceneInstances;
+    void destroyImpl();
+    static void externalSceneWrite() noexcept;
+    void attachFromList(RenderScene *scene) {
+        _scene = scene;
+        _localDataUpdated = true;
+    }
+    void detachFromList() { _scene = nullptr; }
+#endif
     CC_DISALLOW_COPY_MOVE_ASSIGN(Model);
 };
 

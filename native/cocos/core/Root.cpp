@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #include "core/Root.h"
+#include "scene/instance-table/SceneInstances.h"
 #include "2d/renderer/Batcher2d.h"
 #include "application/ApplicationManager.h"
 #include "bindings/event/EventDispatcher.h"
@@ -63,6 +64,9 @@ Root *Root::getInstance() {
 
 Root::Root(gfx::Device *device)
 : _device(device) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    scene::instanceTableStartup::closeWindow();
+#endif
     instance = this;
     // TODO(minggo):
     //    this._dataPoolMgr = legacyCC.internal.DataPoolManager && new legacyCC.internal.DataPoolManager(device) as DataPoolManager;
@@ -512,6 +516,9 @@ scene::RenderScene *Root::createScene(const scene::IRenderSceneInfo &info) {
     IntrusivePtr<scene::RenderScene> scene = ccnew scene::RenderScene();
     scene->initialize(info);
     _scenes.emplace_back(scene);
+#if CC_USE_RENDER_INSTANCE_TABLE
+    cc::scene::SceneInstances::constructed(*scene);
+#endif
     return scene.get();
 }
 
@@ -528,6 +535,9 @@ void Root::destroyModel(scene::Model *model) { // NOLINT(readability-convert-mem
         return;
     }
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+    if (scene::SceneInstances::active()) scene::SceneInstances::stop();
+#endif
     if (model->getScene() != nullptr) {
         model->getScene()->removeModel(model);
     }
@@ -560,6 +570,9 @@ scene::Camera *Root::createCamera() const {
 }
 
 void Root::destroyScenes() {
+#if CC_USE_RENDER_INSTANCE_TABLE
+    scene::SceneInstances::interrupt(nullptr);
+#endif
     for (const auto &scene : _scenes) {
         CC_SAFE_DESTROY(scene);
     }

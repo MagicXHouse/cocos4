@@ -29,6 +29,7 @@
 #include "base/Ptr.h"
 #include "base/RefCounted.h"
 #include "core/assets/RenderingSubMesh.h"
+#include "base/RenderInstanceTableConfig.h"
 #include "renderer/gfx-base/GFXDescriptorSet.h"
 #include "renderer/gfx-base/GFXInputAssembler.h"
 #include "renderer/gfx-base/GFXShader.h"
@@ -62,7 +63,12 @@ public:
     void setShaders(const ccstd::vector<IntrusivePtr<gfx::Shader>> &shaders) { _shaders = shaders; }
     void setPasses(const SharedPassArray &passes);
     void setPriority(pipeline::RenderPriority priority) { _priority = priority; }
-    void setOwner(Model *model) { _owner = model; }
+    void setOwner(Model *model) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        if (_owner && model != _owner) invalidateGeometry();
+#endif
+        _owner = model;
+    }
     void setSubMesh(RenderingSubMesh *subMesh);
     void setInstancedWorldMatrixIndex(int32_t worldMatrixIndex) { _instancedWorldMatrixIndex = worldMatrixIndex; }
     void setInstancedSHIndex(int32_t index) { _instancedSHIndex = index; }
@@ -122,6 +128,11 @@ protected:
     int32_t _reflectionProbeType{0};
 
 private:
+#if CC_USE_RENDER_INSTANCE_TABLE
+    friend class Model;
+    void destroyImpl();
+    static void invalidateGeometry();
+#endif
     static int32_t generateId() {
         static int32_t generator = 0;
         return generator++;

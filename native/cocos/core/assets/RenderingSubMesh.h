@@ -23,6 +23,7 @@
 ****************************************************************************/
 
 #pragma once
+#include "base/RenderInstanceTableConfig.h"
 
 #include "3d/assets/Types.h"
 #include "base/RefCounted.h"
@@ -183,13 +184,27 @@ public:
      */
     void enableVertexIdChannel(gfx::Device *device);
 
-    inline void setMesh(Mesh *mesh) { _mesh = mesh; }
+    inline void setMesh(Mesh *mesh) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        if (_mesh && _mesh != mesh) invalidateBuiltGeometry();
+#endif
+        _mesh = mesh;
+    }
     inline Mesh *getMesh() const { return _mesh; }
 
-    inline void setSubMeshIdx(const ccstd::optional<uint32_t> &idx) { _subMeshIdx = idx; }
+    inline void setSubMeshIdx(const ccstd::optional<uint32_t> &idx) {
+#if CC_USE_RENDER_INSTANCE_TABLE
+        if (_subMeshIdx && _subMeshIdx != idx) invalidateBuiltGeometry();
+#endif
+        _subMeshIdx = idx;
+    }
     inline const ccstd::optional<uint32_t> &getSubMeshIdx() const { return _subMeshIdx; }
 
 private:
+#if CC_USE_RENDER_INSTANCE_TABLE
+    void invalidateBuiltGeometry() const noexcept;
+    bool releaseBuffers();
+#endif
     gfx::Buffer *allocVertexIdBuffer(gfx::Device *device);
 
     bool _isOwnerOfIndexBuffer{true};
