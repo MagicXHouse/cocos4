@@ -1,5 +1,8 @@
 #include "SceneInstances.h"
 #if CC_USE_RENDER_INSTANCE_TABLE
+#include "CameraHandoff.h"
+#include "core/geometry/AABB.h"
+#include "scene/Camera.h"
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -18,6 +21,14 @@ uint64_t lastLifetime{};
 uint64_t lastAction{};
 InstanceAction *inFlight{};
 bool editing{};
+ScenePreparation::Group sampleGroup;
+SceneInstances::CameraCounts cameraResults;
+using Models = ccstd::vector<IntrusivePtr<Model>>;
+struct Owners {
+    const Models &models;
+    size_t size() const noexcept { return models.size(); }
+    const Model *operator[](size_t i) const noexcept { return models[i].get(); }
+};
 
 bool equalHandle(InstanceTable::Handle a, InstanceTable::Handle b) noexcept {
     return a.tableId == b.tableId && a.slot == b.slot && a.generation == b.generation;
@@ -33,7 +44,11 @@ bool reserveOne(std::vector<T> &items) {
 }
 } // namespace
 
+SceneInstances::SceneInstances(uint64_t lifetime) noexcept
+: _lifetime(lifetime), _preparation(sampleGroup, lifetime) {}
+
 void SceneInstances::stop() noexcept {
+    sampleGroup.interrupt();
     instanceTableStartup::stop(instanceTableStartup::Reason::SupportLost);
     if (inFlight) inFlight->cancel();
 }
@@ -50,6 +65,7 @@ const SceneInstances *SceneInstances::current(const RenderScene &scene) noexcept
 
 void SceneInstances::constructed(RenderScene &scene) noexcept {
     if (!active()) return;
+    sampleGroup.interrupt();
     if (scene._instances || !scene._models.empty() || lastLifetime == UINT64_MAX || editing || inFlight) {
         stop();
         return;
@@ -59,6 +75,7 @@ void SceneInstances::constructed(RenderScene &scene) noexcept {
 }
 
 void SceneInstances::interrupt(const RenderScene *scene) noexcept {
+    sampleGroup.interrupt();
     if (active() && (editing || (inFlight && (!scene || inFlight->_scene == scene)))) stop();
 }
 
@@ -67,6 +84,7 @@ void SceneInstances::close(RenderScene &scene) noexcept {
     auto *state = scene._instances;
     if (!state || state->_closed) return;
     state->_closed = true;
+    state->_preparation.close();
     state->_tableId = 0;
     if (!state->_table.close()) stop();
     std::vector<Key>().swap(state->_keys);
@@ -187,7 +205,87 @@ bool SceneInstances::verify(const RenderScene &scene, const InstanceTable::ReadT
     return matched == count;
 }
 
-bool SceneInstances::sample(const RenderScene &scene, bool reuse) noexcept {
+namespace {
+bool cameraMode() noexcept {
+    const auto state = instanceTableStartup::status().state;
+    return state == instanceTableStartup::State::Verify || state == instanceTableStartup::State::Candidate;
+}
+
+// Called only by the read visitor. Neither the row block nor an owner
+// obtained from it is stored in the handoff.
+struct CameraRows {
+    static constexpr uint32_t WIDTH = 4;
+    InstanceTable::ReadRow block[WIDTH]{};
+
+    bool stage(const InstanceTable &table, const InstanceTable::ReadTicket &ticket, uint32_t rows,
+               const ScenePreparation::Identity &id, const Model *owner, const Camera &camera,
+               CameraHandoff &capture) noexcept {
+        if (id.kind != ScenePreparation::Kind::Static) return capture.stage(id);
+        if (id.row >= rows) return false;
+        const uint32_t offset = id.row % WIDTH;
+        if (!offset && !table.readRows(ticket, id.row, std::min(WIDTH, rows - id.row), block)) return false;
+        const auto &row = block[offset];
+        const auto &data = row.data;
+        if (row.owner != owner || !(data.state & InstanceTable::Initialized)) return false;
+        const uint32_t mask = camera.getVisibility();
+        bool keep = (data.state & InstanceTable::Enabled) && (data.state & InstanceTable::HasNode) &&
+                    ((mask & data.layer) == data.layer || (mask & data.visFlags) != 0);
+        if (keep && (data.state & InstanceTable::HasBounds)) {
+            const auto &b = data.bounds;
+            geometry::AABB bounds;
+            bounds.setCenter(b.centerX, b.centerY, b.centerZ);
+            bounds.setHalfExtents(b.halfX, b.halfY, b.halfZ);
+            keep = bounds.aabbFrustum(camera.getFrustum());
+        }
+        return capture.stage(id, keep);
+    }
+};
+} // namespace
+
+bool SceneInstances::readyForCamera(const RenderScene &scene) noexcept {
+    if (editing || inFlight || !instanceTableStartup::onBootstrapThread()) return false;
+    const auto *state = current(scene);
+    return state && state->consistent(scene.getModels().size());
+}
+
+uint64_t SceneInstances::beginGraph() noexcept {
+    if (!cameraMode()) return 0;
+    sampleGroup.interrupt();
+    return sampleGroup.revision() == UINT64_MAX ? 0 : sampleGroup.revision();
+}
+
+bool SceneInstances::protectedGraph(uint64_t revision) noexcept {
+    return revision && revision == sampleGroup.revision() && !editing && !inFlight &&
+           cameraMode();
+}
+
+SceneInstances::CameraCounts SceneInstances::cameraCounts() noexcept {
+    return cameraResults;
+}
+
+void SceneInstances::recordComparison(bool matched) noexcept {
+    ++(matched ? cameraResults.matched : cameraResults.rejected);
+}
+
+bool SceneInstances::compare(const RenderScene &scene, CameraHandoff &capture, const Model *const *oldModels,
+                             size_t count, const Model *skybox) noexcept {
+    capture.resetComparison();
+    if (editing || inFlight || !cameraMode() ||
+        (count && !oldModels)) return false;
+    const auto *state = current(scene);
+    if (!state || !state->consistent(scene.getModels().size()) ||
+        (scene.getOctree() && scene.getOctree()->isEnabled())) return false;
+    struct Visible {
+        const Model *const *models;
+        size_t count;
+        size_t size() const noexcept { return count; }
+        const Model *operator[](size_t i) const noexcept { return models[i]; }
+    };
+    return capture.compare(state->_preparation, state->_table, state->_tableId, Owners{scene.getModels()},
+                           state->_keys, state->_kinds, Visible{oldModels, count}, skybox);
+}
+
+bool SceneInstances::sample(const RenderScene &scene, bool reuse, CameraHandoff *capture, const Camera *view) noexcept {
     if (!active()) return false;
     auto *state = scene._instances;
     if (!state || inFlight || editing || !state->consistent(scene.getModels().size()) ||
@@ -195,25 +293,11 @@ bool SceneInstances::sample(const RenderScene &scene, bool reuse) noexcept {
         stop();
         return false;
     }
-    auto &stats = state->_stats;
-    ++stats.requests;
-    if (reuse) return true;
-    auto &table = state->_table;
-    InstanceTable::Preparation work;
-    auto failed = [&stats]() {
-        ++stats.failures;
-        stop();
-        return false;
-    };
-    if (!table.beginPrepare(work)) return failed();
-    for (uint32_t row = 0; row < work.rowCount(); ++row) {
-        const auto *model = static_cast<const Model *>(table.nextOwner(work));
-        if (!model) {
-            (void)table.abortPrepare(work);
-            return failed();
-        }
-        ++stats.inspected;
-        InstanceTable::Data data{};
+
+    // One engine thread. The owning list and registration columns cannot
+    // change in this interval. All storage was reserved by Mutation::added.
+    // The projection and dense test use field loads and local math only.
+    const auto fields = [](const Model *model, InstanceTable::Data &data) noexcept {
         if (const auto *bounds = model->getWorldBounds()) {
             const auto &c = bounds->center;
             const auto &h = bounds->halfExtents;
@@ -227,29 +311,55 @@ bool SceneInstances::sample(const RenderScene &scene, bool reuse) noexcept {
         if (model->isEnabled()) data.state |= InstanceTable::Enabled;
         if (model->isCastShadow()) data.state |= InstanceTable::CastShadow;
         data.visFlags = static_cast<uint32_t>(model->getVisFlags());
-        const auto before = work.bytesWritten();
-        if (!table.prepareRow(work, row, model, data)) return failed();
-        stats.bytes += work.bytesWritten() - before;
-        stats.changed += work.bytesWritten() != before;
+        return true;
+    };
+    const Owners owners{scene.getModels()};
+    const bool verify = instanceTableStartup::status().state == instanceTableStartup::State::Verify;
+    bool staged = capture && cameraMode();
+    const auto readBatch = [&](const InstanceTable::ReadTicket &ticket, uint32_t rows) noexcept {
+        if (!verify && !staged) return true;
+        CameraRows scan;
+        uint32_t dense = 0;
+        const auto check = [&](const ScenePreparation::Identity &item) noexcept {
+            if (state->kind(item.position) != item.kind || item.lifetime != state->_lifetime) return false;
+            // A local staging failure cannot abort a valid S2 verification.
+            if (staged) {
+                staged = view ? scan.stage(state->_table, ticket, rows, item, owners[item.position], *view, *capture)
+                              : capture->stage(item);
+            }
+            if (item.kind != Kind::Static) return item.specialSerial && item.row == UINT32_MAX;
+            if (item.specialSerial || item.row != dense ||
+                !equalHandle(item.handle, state->handle(item.position))) return false;
+            ++dense;
+            return true;
+        };
+        return state->_preparation.visitRead(state->_table, ticket, state->_lifetime, owners,
+                                              state->_keys, state->_kinds, check) &&
+               dense == rows && (!verify || state->verify(scene, ticket, rows));
+    };
+
+    editing = true;
+    const bool valid = state->_preparation.sample(state->_table, state->_tableId, owners,
+                                                  state->_keys, state->_kinds, reuse && !staged, fields, readBatch, state->_stats);
+    editing = false;
+    if (valid && staged) capture->publish(state->_lifetime, sampleGroup.revision());
+    if (!valid) {
+        ++state->_stats.failures;
+        stop();
     }
-    const auto ticket = table.publishAndRead(work);
-    if (!ticket.tableId) return failed();
-    const bool valid = instanceTableStartup::status().state != instanceTableStartup::State::Verify ||
-                       state->verify(scene, ticket, work.rowCount());
-    if (!table.endRead(ticket) || !valid) return failed();
-    ++stats.batches;
-    return true;
+    return valid;
 }
 
 bool SceneInstances::revoke(Model *model, size_t i, const Registration *expected) noexcept {
     const auto h = handle(i);
     if (expected && (expected->lifetime != _lifetime || !equalHandle(expected->handle, h))) return false;
     if (_kinds[i] == Kind::Static) {
-        if (!_table.eraseIfOwner(h, model)) return false;
+        if ((expected && expected->specialSerial) || !_table.eraseIfOwner(h, model)) return false;
         ++_stats.revocations;
     } else if (_kinds[i] == Kind::Unknown || _kinds[i] == Kind::Revoked || _keys[i].generation != 0 || _keys[i].slot != UINT32_MAX) {
         return false;
     }
+    if (!_preparation.revoke(i, _kinds[i], model, expected ? &expected->specialSerial : nullptr)) return false;
     _keys[i] = {};
     _kinds[i] = Kind::Revoked;
     return true;
@@ -257,6 +367,7 @@ bool SceneInstances::revoke(Model *model, size_t i, const Registration *expected
 
 SceneInstances::Mutation::Mutation(RenderScene &scene, Model *model, InstanceAction *action, bool adding) noexcept {
     if (!active()) return;
+    sampleGroup.interrupt();
     auto *data = scene._instances;
     if (!data || editing || inFlight != action || !model || !data->consistent(scene._models.size()) ||
         (scene._octree && scene._octree->isEnabled()) || (adding && (!action || model->getScene()))) {
@@ -300,10 +411,12 @@ void SceneInstances::Mutation::added(RenderScene &scene, Model *model) noexcept 
         return;
     }
     InstanceTable::Handle h{};
+    const uint64_t serial = _kind == Kind::Static ? 0 : _action->_serial;
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
 #endif
-        if (!reserveOne(state._keys) || !reserveOne(state._kinds)) {
+        if (!reserveOne(state._keys) || !reserveOne(state._kinds) ||
+            !state._preparation.added(_length, _kind, model, serial)) {
             stop();
             return;
         }
@@ -327,7 +440,7 @@ void SceneInstances::Mutation::added(RenderScene &scene, Model *model) noexcept 
         state._tableId = h.tableId;
         ++state._stats.commits;
     }
-    _action->_next = {state._lifetime, _action->_build.lease, _action->_build.build, h};
+    _action->_next = {state._lifetime, _action->_build.lease, _action->_build.build, h, serial};
     _action->_step = InstanceAction::Step::Finished;
     _armed = false;
 }
@@ -340,7 +453,7 @@ void SceneInstances::Mutation::removing(RenderScene &scene, Model *model, size_t
         return;
     }
     if (_action && _action->_pending) {
-        if (_data->_kinds[i] != Kind::Revoked || _data->_keys[i].generation != 0 ||
+        if (_data->_kinds[i] != Kind::Revoked || _data->_keys[i].slot != UINT32_MAX || _data->_keys[i].generation != 0 ||
             _action->_old.lifetime != _data->_lifetime) {
             stop();
             return;
@@ -379,6 +492,7 @@ void SceneInstances::Mutation::missed() noexcept {
 InstanceAction::InstanceAction(RenderScene &scene, Model &model, Intent intent, const Registration &previous) noexcept
 : _intent(intent), _old(previous) {
     if (!SceneInstances::active()) return;
+    sampleGroup.interrupt();
     auto *state = scene._instances;
     const auto &models = scene.getModels();
     const bool detached = intent == Intent::RecycleDetached;

@@ -117,12 +117,12 @@ using namespace cc::scene::instanceTableStartup;
 
 // Simulated pair. Trusted local evidence and peer input are separate values.
 Bootstrap trusted(Mode mode) {
-    return {{1, 0x42A0B1, 1, true, mode, Scope::StaticModels, true},
+    return {{2, 0x42A0B1, 1, true, mode, Scope::StaticModels, true},
             true, true, true, true, true, true, true, true, Octree::Disabled};
 }
 
 Agreement request(Mode mode) {
-    return {1, 0x42A0B1, 1, true, mode, Scope::StaticModels, true};
+    return {2, 0x42A0B1, 1, true, mode, Scope::StaticModels, true};
 }
 
 void expect(State state, Reason reason) {
@@ -260,7 +260,10 @@ void rejectMismatch() {
         local.expected.confirmed = false;
         expected = Reason::Unconfirmed;
     } else if (named("G2-protocol")) {
-        peer.protocol = 2;
+        peer.protocol = 1;
+        expected = Reason::Protocol;
+    } else if (named("G2-both-old-protocol")) {
+        local.expected.protocol = peer.protocol = 1;
         expected = Reason::Protocol;
     } else if (named("G2-both-invalid-protocol")) {
         local.expected.protocol = peer.protocol = 99;

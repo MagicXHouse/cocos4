@@ -22,7 +22,9 @@
  THE SOFTWARE.
 ****************************************************************************/
 
+#include "scene/instance-table/ClientFlight.h"
 #include "VKSwapchain.h"
+#include "VKClientFrame.h"
 #include "VKCommands.h"
 #include "VKDevice.h"
 #include "VKGPUObjects.h"
@@ -240,6 +242,9 @@ void CCVKSwapchain::doInit(const SwapchainInfo &info) {
 }
 
 void CCVKSwapchain::doDestroy() {
+#if CC_S3_DIRECT_CLIENT
+    render::ClientFlight::invalidate();
+#endif
     if (!_gpuSwapchain) return;
 
     CCVKDevice::getInstance()->waitAllFences();
@@ -262,6 +267,9 @@ void CCVKSwapchain::doDestroy() {
 }
 
 void CCVKSwapchain::doResize(uint32_t width, uint32_t height, SurfaceTransform /*transform*/) {
+#if CC_S3_DIRECT_CLIENT
+    render::ClientFlight::invalidate();
+#endif
     checkSwapchainStatus(width, height); // the orientation info from system event is not reliable
 }
 
@@ -420,7 +428,21 @@ bool CCVKSwapchain::checkSwapchainStatus(uint32_t width, uint32_t height) {
     return true;
 }
 
+#if CC_S3_DIRECT_CLIENT
+void CCVKSwapchain::retireCameraImage() {
+    if (VKClientFrame::active.surface != this) return;
+    auto *device = CCVKDevice::getInstance();
+    device->waitAllFences();
+    destroySwapchain(device->gpuDevice());
+    _gpuSwapchain->lastPresentResult = VK_NOT_READY; // recreate before another acquire
+}
+#endif
+
 void CCVKSwapchain::destroySwapchain(CCVKGPUDevice *gpuDevice) {
+#if CC_S3_DIRECT_CLIENT
+    VKClientFrame::detach(this);
+    render::ClientFlight::invalidate();
+#endif
     if (_gpuSwapchain->vkSwapchain != VK_NULL_HANDLE) {
         _gpuSwapchain->swapchainImages.clear();
 
@@ -437,6 +459,9 @@ void CCVKSwapchain::destroySwapchain(CCVKGPUDevice *gpuDevice) {
 }
 
 void CCVKSwapchain::doDestroySurface() {
+#if CC_S3_DIRECT_CLIENT
+    render::ClientFlight::invalidate();
+#endif
     if (!_gpuSwapchain || _gpuSwapchain->vkSurface == VK_NULL_HANDLE) return;
     auto *gpuDevice = CCVKDevice::getInstance()->gpuDevice();
     const auto *gpuContext = CCVKDevice::getInstance()->gpuContext();
@@ -450,6 +475,9 @@ void CCVKSwapchain::doDestroySurface() {
 }
 
 void CCVKSwapchain::doCreateSurface(void *windowHandle) { // NOLINT
+#if CC_S3_DIRECT_CLIENT
+    render::ClientFlight::invalidate();
+#endif
     if (!_gpuSwapchain || _gpuSwapchain->vkSurface != VK_NULL_HANDLE) return;
     createVkSurface();
 #if CC_PLATFORM == CC_PLATFORM_ANDROID

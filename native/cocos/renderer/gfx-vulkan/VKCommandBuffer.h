@@ -37,6 +37,10 @@ public:
     CCVKCommandBuffer();
     ~CCVKCommandBuffer() override;
 
+#if CC_S3_DIRECT_CLIENT
+    bool idleForCamera() const noexcept;
+#endif
+
     void begin(RenderPass *renderPass, uint32_t subpass, Framebuffer *frameBuffer) override;
     void end() override;
     void beginRenderPass(RenderPass *renderPass, Framebuffer *fbo, const Rect &renderArea, const Color *colors, float depth, uint32_t stencil, CommandBuffer *const *secondaryCBs, uint32_t secondaryCBCount) override;

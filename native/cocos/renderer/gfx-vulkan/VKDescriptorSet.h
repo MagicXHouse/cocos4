@@ -40,6 +40,21 @@ public:
 
     void update() override;
     void forceUpdate() override;
+#if CC_S3_DIRECT_CLIENT
+    bool cameraBindingsCurrent() const noexcept {
+        if (_isDirty || !_layout || !_gpuDescriptorSet || !_gpuDescriptorSet->gpuLayout) return false;
+        const auto &bindings = _gpuDescriptorSet->gpuDescriptors;
+        if (bindings.size() != _buffers.size() || bindings.size() != _textures.size() ||
+            bindings.size() != _samplers.size()) return false;
+        // CPU binding pointers are non-owning. Do not dereference them.
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            const auto &gpu = bindings[i];
+            if (!!_buffers[i].ptr != !!gpu.gpuBufferView || !!_textures[i].ptr != !!gpu.gpuTextureView ||
+                !!_samplers[i].ptr != !!gpu.gpuSampler) return false;
+        }
+        return true;
+    }
+#endif
 
     inline CCVKGPUDescriptorSet *gpuDescriptorSet() const { return _gpuDescriptorSet; }
 

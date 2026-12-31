@@ -72,6 +72,9 @@ void CCVKBuffer::createBufferView(uint32_t range) {
 }
 
 void CCVKBuffer::doDestroy() {
+#if CC_S3_DIRECT_CLIENT
+    if (_gpuBufferView) _gpuBufferView->cameraOwnerAlive = false;
+#endif
     _gpuBufferView = nullptr;
     _gpuBuffer = nullptr;
 }

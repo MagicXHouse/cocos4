@@ -28,6 +28,8 @@
 #include "VKCommands.h"
 #include "VKDevice.h"
 #include "VKQueue.h"
+#include "VKClientFrame.h"
+#include "VKCameraSubmit.h"
 
 namespace cc {
 namespace gfx {
@@ -52,12 +54,23 @@ void CCVKQueue::doDestroy() {
 
 void CCVKQueue::submit(CommandBuffer *const *cmdBuffs, uint32_t count) {
     CCVKDevice *device = CCVKDevice::getInstance();
+#if CC_S3_DIRECT_CLIENT
+    auto *flight = render::ClientFlight::current;
+    if (flight && (flight->owner.device != device || flight->owner.queue != this ||
+                   count != 1 || !cmdBuffs || flight->owner.commands != cmdBuffs[0] ||
+                   static_cast<CCVKCommandBuffer *>(cmdBuffs[0])->_pendingQueue.size() != 1)) {
+        render::ClientFlight::fatal("unexpected primary command buffer");
+    }
+#endif
     _gpuQueue->commandBuffers.clear();
 
 #if BARRIER_DEDUCTION_LEVEL >= BARRIER_DEDUCTION_LEVEL_BASIC
     device->gpuBarrierManager()->update(device->gpuTransportHub());
 #endif
     device->gpuBufferHub()->flush(device->gpuTransportHub());
+#if CC_S3_DIRECT_CLIENT
+    if (render::ClientFlight::imageSerial) VKClientFrame::prepareSubmit(device, this);
+#endif
 
     if (!device->gpuTransportHub()->empty(false)) {
         _gpuQueue->commandBuffers.push_back(device->gpuTransportHub()->packageForFlight(false));
@@ -88,12 +101,62 @@ void CCVKQueue::submit(CommandBuffer *const *cmdBuffs, uint32_t count) {
     submitInfo.pWaitSemaphores = _gpuQueue->lastSignaledSemaphores.data();
     submitInfo.pWaitDstStageMask = _gpuQueue->submitStageMasks.data();
     submitInfo.commandBufferCount = utils::toUint(_gpuQueue->commandBuffers.size());
-    submitInfo.pCommandBuffers = &_gpuQueue->commandBuffers[0];
+    submitInfo.pCommandBuffers = _gpuQueue->commandBuffers.data();
     submitInfo.signalSemaphoreCount = waitSemaphoreCount ? 1 : 0;
     submitInfo.pSignalSemaphores = &signal;
 
     VkFence vkFence = device->gpuFencePool()->alloc();
-    VK_CHECK(vkQueueSubmit(_gpuQueue->vkQueue, 1, &submitInfo, vkFence));
+#if CC_S3_DIRECT_CLIENT
+    using Flight = render::ClientFlight;
+    if (Flight::imageSerial) {
+        auto &image = VKClientFrame::active;
+        auto *pool = device->gpuFencePool();
+        if (!image.matches() || image.queue != this || image.device != device || waitSemaphoreCount ||
+            !vkFence || !pool->size() || pool->data()[pool->size() - 1] != vkFence)
+            Flight::fatal("changed submit source");
+        VkResult accepted = VK_NOT_READY;
+        bool complete = false;
+        if (flight) {
+            complete = submitCamera(*flight, device, this, _gpuQueue->vkQueue, submitInfo, vkFence, &accepted);
+        } else {
+            // The paired product also executes ordinary, unsupported graphs.
+            if (vkGetFenceStatus(device->gpuDevice()->vkDevice, vkFence) != VK_NOT_READY)
+                Flight::fatal("legacy fence");
+            accepted = vkQueueSubmit(_gpuQueue->vkQueue, 1, &submitInfo, vkFence);
+            if (accepted == VK_SUCCESS) {
+                waitCameraFences(device->gpuDevice()->vkDevice, 1, &vkFence);
+                complete = image.matches() && device->gpuFencePool() == pool &&
+                           pool->size() && pool->data()[pool->size() - 1] == vkFence;
+            }
+        }
+        if (!complete) {
+            if (accepted != VK_ERROR_OUT_OF_HOST_MEMORY && accepted != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                Flight::fatal("queue submit or fence wait");
+            pool->withdraw(vkFence);
+            if (flight) flight->rejected();
+            Flight::outcome = Flight::Outcome::Failed;
+            std::fprintf(stderr, "S3 rejected submit %d\n", int(accepted));
+            return;
+        }
+        ++image.submits;
+        image.submitted = vkFence;
+        // Host completion precedes present. No pending present wait can
+        // outlive reuse of a pooled binary semaphore.
+        return;
+    } else if (flight) {
+        if (!submitCamera(*flight, device, this, _gpuQueue->vkQueue, submitInfo, vkFence))
+            Flight::fatal("queue submit or fence wait");
+    } else if (pairedQueue()) {
+        // No single image receipt (e.g. a legacy multi-surface submission).
+        // Never publish a semaphore or recycle a slot after an unknown result.
+        if (!vkFence || vkGetFenceStatus(device->gpuDevice()->vkDevice, vkFence) != VK_NOT_READY ||
+            vkQueueSubmit(_gpuQueue->vkQueue, 1, &submitInfo, vkFence) != VK_SUCCESS)
+            Flight::fatal("untracked legacy submit");
+    } else
+#endif
+    {
+        VK_CHECK(vkQueueSubmit(_gpuQueue->vkQueue, 1, &submitInfo, vkFence));
+    }
 
     _gpuQueue->lastSignaledSemaphores.assign(1, signal);
 }

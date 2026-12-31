@@ -24,6 +24,7 @@
 
 #include "core/Root.h"
 #include "scene/instance-table/SceneInstances.h"
+#include "scene/instance-table/ClientCamera.h"
 #include "2d/renderer/Batcher2d.h"
 #include "application/ApplicationManager.h"
 #include "bindings/event/EventDispatcher.h"
@@ -56,6 +57,11 @@ namespace cc {
 
 namespace {
 Root *instance = nullptr;
+#if CC_S3_DIRECT_CLIENT
+// Anchor the original acquire before the scene update and BeforeCommit.
+// A later replacement, including one with the same slot, cannot qualify.
+thread_local uint64_t rootAcquisition{};
+#endif
 }
 
 Root *Root::getInstance() {
@@ -405,6 +411,14 @@ void Root::frameMoveProcess(bool isNeedUpdateScene, int32_t totalFrames) {
 
     if (_pipelineRuntime != nullptr && !_cameraList.empty()) {
         _device->acquire(_swapchains);
+#if CC_S3_DIRECT_CLIENT
+        rootAcquisition = render::ClientFlight::acquired.serial;
+        if (render::ClientFlight::failedAcquire) {
+            render::ClientFlight::failedAcquire = false;
+            _cameraList.clear();
+            return;
+        }
+#endif
 
         // NOTE: c++ doesn't have a Director, so totalFrames need to be set from JS
         uint32_t stamp = totalFrames;
@@ -442,12 +456,39 @@ void Root::frameMoveEnd() {
         CC_DEBUG_RENDERER->update();
     #endif
 
-        emit<BeforeRender>();
-        _pipelineRuntime->render(_cameraList);
+#if CC_S3_DIRECT_CLIENT
+        if (scene::instanceTableStartup::clientPaired()) {
+            render::ClientCameraFrame frame(this, _pipelineRuntime.get(), &_cameraList);
+            emit<BeforeRender>();
+            if (frame.offer() && frame.acquisition == rootAcquisition &&
+                frame.pipeline == _pipelineRuntime.get() &&
+                scene::instanceTableStartup::clientPaired()) {
+                _pipelineRuntime->render(_cameraList);
+            }
+        } else
+#endif
+        {
+            emit<BeforeRender>();
+            _pipelineRuntime->render(_cameraList);
+        }
         emit<AfterRender>();
 #endif
-        _device->present();
-        emit<AfterPresent>();
+#if CC_S3_DIRECT_CLIENT
+        if ((rootAcquisition || render::ClientFlight::imageSerial) &&
+            !render::ClientFlight::canPresent(rootAcquisition)) {
+            render::ClientFlight::cancel();
+        } else
+#endif
+        {
+#if CC_S3_DIRECT_CLIENT
+            render::ClientFlight::presenting = rootAcquisition;
+#endif
+            _device->present();
+#if CC_S3_DIRECT_CLIENT
+            render::ClientFlight::presenting = 0;
+#endif
+            emit<AfterPresent>();
+        }
     }
 
     if (_batcher != nullptr) {
@@ -456,6 +497,19 @@ void Root::frameMoveEnd() {
 }
 
 void Root::frameMove(float deltaTime, int32_t totalFrames) { // NOLINT
+#if CC_S3_DIRECT_CLIENT
+    // Reject re-entry before another update/acquire can change the list
+    // or the swapchain receipt of the outer Root call.
+    static thread_local bool renderingClient = false;
+    if (renderingClient) {
+        if (auto *outer = render::ClientCameraFrame::current) outer->invalidate();
+        return;
+    }
+    struct ClientTick {
+        ~ClientTick() { renderingClient = false; }
+    } tick;
+    renderingClient = scene::instanceTableStartup::clientPaired();
+#endif
     render::baseline::beginFrame(static_cast<uint32_t>(totalFrames));
     CCObject::deferredDestroy();
 
@@ -477,6 +531,9 @@ void Root::frameMove(float deltaTime, int32_t totalFrames) { // NOLINT
         frameMoveProcess(true, totalFrames);
         frameMoveEnd();
     }
+#if CC_S3_DIRECT_CLIENT
+    if (render::ClientFlight::imageSerial) render::ClientFlight::cancel();
+#endif
     render::baseline::endFrame();
 }
 

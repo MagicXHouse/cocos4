@@ -22,6 +22,7 @@
  THE SOFTWARE.
 ****************************************************************************/
 
+#include "scene/instance-table/ClientFlight.h"
 #include "VKCommandBuffer.h"
 #include "VKBuffer.h"
 #include "VKCommands.h"
@@ -82,6 +83,12 @@ void CCVKCommandBuffer::doDestroy() {
     _gpuCommandBuffer = nullptr;
 }
 
+#if CC_S3_DIRECT_CLIENT
+bool CCVKCommandBuffer::idleForCamera() const noexcept {
+    return _gpuCommandBuffer && !_gpuCommandBuffer->began && _pendingQueue.empty();
+}
+#endif
+
 void CCVKCommandBuffer::begin(RenderPass *renderPass, uint32_t subpass, Framebuffer *frameBuffer) {
     CC_ASSERT(!_gpuCommandBuffer->began);
     if (_gpuCommandBuffer->began) return;
@@ -117,7 +124,14 @@ void CCVKCommandBuffer::begin(RenderPass *renderPass, uint32_t subpass, Framebuf
         beginInfo.flags |= VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
     }
 
-    VK_CHECK(vkBeginCommandBuffer(_gpuCommandBuffer->vkCommandBuffer, &beginInfo));
+#if CC_S3_DIRECT_CLIENT
+    if (auto *flight = render::ClientFlight::current; flight && flight->owner.commands == this) {
+        if (vkBeginCommandBuffer(_gpuCommandBuffer->vkCommandBuffer, &beginInfo) != VK_SUCCESS) render::ClientFlight::fatal("command begin");
+    } else
+#endif
+    {
+        VK_CHECK(vkBeginCommandBuffer(_gpuCommandBuffer->vkCommandBuffer, &beginInfo));
+    }
 
     _gpuCommandBuffer->began = true;
     _gpuCommandBuffer->recordedBuffers.clear();
@@ -130,7 +144,14 @@ void CCVKCommandBuffer::end() {
     _curGPUFBO = nullptr;
     _curGPUInputAssembler = nullptr;
     _curDynamicStates.viewport.width = _curDynamicStates.viewport.height = _curDynamicStates.scissor.width = _curDynamicStates.scissor.height = 0U;
-    VK_CHECK(vkEndCommandBuffer(_gpuCommandBuffer->vkCommandBuffer));
+#if CC_S3_DIRECT_CLIENT
+    if (auto *flight = render::ClientFlight::current; flight && flight->owner.commands == this) {
+        if (vkEndCommandBuffer(_gpuCommandBuffer->vkCommandBuffer) != VK_SUCCESS) render::ClientFlight::fatal("command end");
+    } else
+#endif
+    {
+        VK_CHECK(vkEndCommandBuffer(_gpuCommandBuffer->vkCommandBuffer));
+    }
     _gpuCommandBuffer->began = false;
 
     _pendingQueue.push(_gpuCommandBuffer->vkCommandBuffer);

@@ -40,6 +40,7 @@ cc_set_if_undefined(USE_PHYSICS_PHYSX        OFF)
 cc_set_if_undefined(USE_BOX2D_JSB            OFF)
 cc_set_if_undefined(USE_MODULES              OFF)
 cc_set_if_undefined(USE_RENDER_INSTANCE_TABLE OFF)
+cc_set_if_undefined(USE_S3_DIRECT_VULKAN OFF)
 cc_set_if_undefined(USE_XR                   OFF)
 cc_set_if_undefined(USE_SERVER_MODE          OFF)
 cc_set_if_undefined(USE_AR_MODULE            OFF)
@@ -3557,6 +3558,15 @@ if(MSVC)
         /ignore:4098 # defaultlib 'library' conflicts with use of other libs; use /NODEFAULTLIB:library
         /ignore:4204 # 'filename' is missing debugging information for referencing module; linking object as if no debug info
     )
+endif()
+
+# A separate product build. Device creation precedes the first script,
+# so the signed peer can never change threading on an existing device.
+if(USE_S3_DIRECT_VULKAN)
+    if(NOT WIN32 OR NOT CC_USE_VULKAN OR NOT USE_RENDER_INSTANCE_TABLE OR USE_SERVER_MODE)
+        message(FATAL_ERROR "USE_S3_DIRECT_VULKAN requires a Windows Vulkan client with the render instance table")
+    endif()
+    target_compile_definitions(${ENGINE_NAME} PUBLIC CC_S3_PAIRED_DIRECT_VULKAN=1)
 endif()
 
 if(CC_USE_VULKAN)

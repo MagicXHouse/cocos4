@@ -128,6 +128,12 @@ bool InstanceTable::contains(Handle handle) const noexcept {
     return resolve(handle) != INVALID;
 }
 
+bool InstanceTable::matchesOwner(Handle handle, const void *expectedOwner) const noexcept {
+    if (!expectedOwner || isBusy()) return false;
+    const uint32_t row = resolve(handle);
+    return row != INVALID && row < _owners.size() && _owners[row] == expectedOwner;
+}
+
 bool InstanceTable::write(Handle handle, const Data &data) noexcept {
     if (isBusy()) {
         return false;
@@ -266,6 +272,24 @@ bool InstanceTable::preparing(const Preparation &work) const noexcept {
     return _phase == Phase::Preparing && work._tableId == _tableId;
 }
 
+bool InstanceTable::resolveForPrepare(const Preparation &work, Handle handle, const void *expectedOwner,
+                                      uint32_t &outRow) const noexcept {
+    if (!preparing(work) || work._nextRow != 0 || !expectedOwner) {
+        return false;
+    }
+    const uint32_t count = work.rowCount();
+    if (_rowToSlot.size() != count || _owners.size() != count || _bounds.size() != count ||
+        _layers.size() != count || _visFlags.size() != count || _states.size() != count) {
+        return false;
+    }
+    const uint32_t row = resolve(handle);
+    if (row == INVALID || _owners[row] != expectedOwner) {
+        return false;
+    }
+    outRow = row;
+    return true;
+}
+
 bool InstanceTable::prepareRow(Preparation &work, uint32_t row, const void *owner, const Data &data) noexcept {
     if (!preparing(work)) {
         return false;
@@ -328,6 +352,21 @@ InstanceTable::ReadTicket InstanceTable::publishAndRead(Preparation &work) noexc
 bool InstanceTable::reading(const ReadTicket &ticket) const noexcept {
     return _phase == Phase::Reading && ticket.tableId == _tableId &&
            ticket.structureVersion == _structureVersion && ticket.batch == _batch;
+}
+
+bool InstanceTable::hasReadRows(const ReadTicket &ticket, uint32_t count) const noexcept {
+    return reading(ticket) && _rowToSlot.size() == count && _owners.size() == count &&
+           _bounds.size() == count && _layers.size() == count && _visFlags.size() == count &&
+           _states.size() == count;
+}
+
+bool InstanceTable::resolveForRead(const ReadTicket &ticket, Handle handle, const void *expectedOwner,
+                                   uint32_t &outRow) const noexcept {
+    if (!expectedOwner || !hasReadRows(ticket, static_cast<uint32_t>(_owners.size()))) return false;
+    const uint32_t row = resolve(handle);
+    if (row == INVALID || _owners[row] != expectedOwner || !(_states[row] & Initialized)) return false;
+    outRow = row;
+    return true;
 }
 
 bool InstanceTable::readRows(const ReadTicket &ticket, uint32_t first, uint32_t count, ReadRow *out) const noexcept {

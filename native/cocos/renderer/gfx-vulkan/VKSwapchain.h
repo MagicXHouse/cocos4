@@ -44,6 +44,9 @@ public:
 
     inline CCVKGPUSwapchain *gpuSwapchain() { return _gpuSwapchain; }
 
+#if CC_S3_DIRECT_CLIENT
+    void retireCameraImage();
+#endif
     bool checkSwapchainStatus(uint32_t width = 0, uint32_t height = 0);
 
 protected:

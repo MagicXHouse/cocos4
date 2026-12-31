@@ -4,6 +4,7 @@
 #if CC_USE_RENDER_INSTANCE_TABLE
 #include "InstanceTable.h"
 #include "InstanceTableStartup.h"
+#include "ScenePreparation.h"
 
 namespace cc {
 class Mesh;
@@ -12,6 +13,8 @@ namespace scene {
 class Model;
 class RenderScene;
 class InstanceAction;
+class CameraHandoff;
+class Camera;
 
 // Internal to the audited construction path. The host supplies the actual completed
 // build, not a requested table classification. No ownership crosses a callback.
@@ -30,11 +33,14 @@ struct Registration {
     uint64_t lease{};
     uint64_t build{};
     InstanceTable::Handle handle{};
+    // A non-static rebind may keep both lease and build. Bind this receipt
+    // to the unique attach action, without inventing a table handle.
+    uint64_t specialSerial{};
 };
 
 class SceneInstances final {
 public:
-    enum class Kind : uint8_t { Unknown, Static, EmptyNull, EmptyZero, Excluded, Revoked };
+    using Kind = ScenePreparation::Kind;
     struct Metrics {
         uint64_t candidates{}, commits{}, revocations{}, shifts{}, additionalComparisons{};
         uint64_t requests{}, batches{}, inspected{}, changed{}, bytes{}, copied{}, failures{};
@@ -53,9 +59,20 @@ public:
     InstanceTable::Handle handle(size_t i) const noexcept;
     bool contains(InstanceTable::Handle h) const noexcept;
     Metrics metrics() const noexcept;
+    ScenePreparation::Storage preparationStorage() const noexcept { return _preparation.storage(); }
     // Per batchFrustumCulling invocation, not a frame number or a result index.
     // All borrows end inside this call, before any existing culling code is entered.
-    static bool sample(const RenderScene &scene, bool reuse = false) noexcept;
+    static bool sample(const RenderScene &scene, bool reuse = false, CameraHandoff *capture = nullptr,
+                       const Camera *view = nullptr) noexcept;
+    // Independent camera queries only. An edit, a nested graph or a clear invalidates pending captures.
+    static bool readyForCamera(const RenderScene &scene) noexcept;
+    static uint64_t beginGraph() noexcept;
+    static bool protectedGraph(uint64_t revision) noexcept;
+    struct CameraCounts { uint64_t matched{}, rejected{}; };
+    static CameraCounts cameraCounts() noexcept;
+    static void recordComparison(bool matched) noexcept;
+    static bool compare(const RenderScene &scene, CameraHandoff &capture, const Model *const *oldModels,
+                        size_t count, const Model *skybox) noexcept;
 
     // No member of the original scene is needed to unwind after a failure.
     class Mutation final {
@@ -82,9 +99,9 @@ private:
     friend class RenderScene;
     friend struct SceneInstancesTest;
     static void destroyForClear(Model *model);
-    struct Key { uint32_t slot{UINT32_MAX}; uint32_t generation{}; };
+    using Key = ScenePreparation::Key;
     static_assert(sizeof(Key) == 8 && sizeof(Kind) == 1);
-    explicit SceneInstances(uint64_t lifetime) noexcept : _lifetime(lifetime) {}
+    explicit SceneInstances(uint64_t lifetime) noexcept;
     static Kind classify(const InstanceBuild &build, Model *model) noexcept;
     bool revoke(Model *model, size_t i, const Registration *expected) noexcept;
     bool consistent(size_t count) const noexcept;
@@ -92,6 +109,7 @@ private:
     const uint64_t _lifetime;
     uint64_t _tableId{};
     InstanceTable _table;
+    ScenePreparation _preparation;
     std::vector<Key> _keys;
     std::vector<Kind> _kinds;
     Metrics _stats;

@@ -22,7 +22,9 @@
  THE SOFTWARE.
 ****************************************************************************/
 
+#include "scene/instance-table/ClientFlight.h"
 #include "VKDevice.h"
+#include "VKClientFrame.h"
 #include "VKBuffer.h"
 #include "VKCommandBuffer.h"
 #include "VKCommands.h"
@@ -508,6 +510,10 @@ bool CCVKDevice::doInit(const DeviceInfo & /*info*/) {
 }
 
 void CCVKDevice::doDestroy() {
+#if CC_S3_DIRECT_CLIENT
+    if (VKClientFrame::active.device == this) render::ClientFlight::cancel();
+    render::ClientFlight::invalidate();
+#endif
     waitAllFences();
 
     SPIRVUtils::getInstance()->destroy();
@@ -606,9 +612,56 @@ VkImageMemoryBarrier presentBarrier{
     0, // NOLINT(modernize-use-nullptr) platform dependent type
     {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
 };
+
+void recordWindowBarriers(CCVKGPUTransportHub *hub) {
+    hub->checkIn(
+        [&](const CCVKGPUCommandBuffer *gpuCommandBuffer) {
+            vkCmdPipelineBarrier(gpuCommandBuffer->vkCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0, 0, nullptr, 0, nullptr, utils::toUint(vkSwapchains.size()), vkAcquireBarriers.data());
+        },
+        false, false);
+
+    hub->checkIn(
+        [&](const CCVKGPUCommandBuffer *gpuCommandBuffer) {
+            vkCmdPipelineBarrier(gpuCommandBuffer->vkCommandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, nullptr, 0, nullptr, utils::toUint(vkSwapchains.size()), vkPresentBarriers.data());
+        },
+        false, true);
+}
 } // namespace
 
+#if CC_S3_DIRECT_CLIENT
+// WSI commands belong only to the immediately following graphics submission.
+// Resource transfers never depend on an image being rendered or presented.
+void VKClientFrame::prepareSubmit(CCVKDevice *owner, CCVKQueue *submitter) noexcept {
+    if (!active.matches() || active.device != owner || active.queue != submitter)
+        Flight::fatal("changed image before transfer");
+    finishTransfers();
+    if (active.barriers && !active.submits) recordWindowBarriers(owner->gpuTransportHub());
+}
+
+void VKClientFrame::forgetImage() noexcept {
+    vkSwapchains.clear();
+    vkSwapchainIndices.clear();
+    gpuSwapchains.clear();
+}
+#endif
+
 void CCVKDevice::acquire(Swapchain *const *swapchains, uint32_t count) {
+#if CC_S3_DIRECT_CLIENT
+    using Flight = render::ClientFlight;
+    if (Flight::imageSerial) {
+        // Re-entry never gets a second outstanding image.
+        Flight::invalidate();
+        Flight::failedAcquire = true;
+        return;
+    }
+    Flight::invalidate();
+    Flight::failedAcquire = false;
+    const bool controlled = pairedQueue() && count == 1 && !_xr;
+    // A synchronous DeviceValidator forwards acquire/submit/present to
+    // this same actor. Only the actor owns WSI, never a candidate lease.
+#endif
     if (_onAcquire) _onAcquire->execute();
 
     auto *queue = static_cast<CCVKQueue *>(_queue);
@@ -639,39 +692,95 @@ void CCVKDevice::acquire(Swapchain *const *swapchains, uint32_t count) {
         vkSwapchainIndices.push_back(swapchain->gpuSwapchain()->curImageIndex);
     }
 
+#if CC_S3_DIRECT_CLIENT
+    if (controlled && vkSwapchains.empty()) {
+        render::ClientFlight::failedAcquire = true;
+        return;
+    }
+#endif
     _gpuDescriptorSetHub->flush();
     _gpuSemaphorePool->reset();
 
     for (uint32_t i = 0; i < vkSwapchains.size(); ++i) {
-        VkSemaphore acquireSemaphore = _gpuSemaphorePool->alloc();
-        VkResult res = vkAcquireNextImageKHR(_gpuDevice->vkDevice, vkSwapchains[i], ~0ULL,
-                                             acquireSemaphore, VK_NULL_HANDLE, &vkSwapchainIndices[i]);
-        CC_ASSERT(res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR);
+#if CC_S3_DIRECT_CLIENT
+        if (controlled) {
+            auto *pool = gpuFencePool();
+            const VkFence fence = pool->alloc();
+            if (!fence || vkGetFenceStatus(_gpuDevice->vkDevice, fence) != VK_NOT_READY)
+                Flight::fatal("acquire fence");
+            // A finite acquire timeout owns no image and can retry next frame.
+            const auto res = vkAcquireNextImageKHR(_gpuDevice->vkDevice, vkSwapchains[i],
+                                                   1000000000ULL, VK_NULL_HANDLE, fence, &vkSwapchainIndices[i]);
+            if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
+                if (res == VK_ERROR_DEVICE_LOST) Flight::fatal("acquire device lost");
+                pool->withdraw(fence);
+                if (res == VK_ERROR_OUT_OF_DATE_KHR) gpuSwapchains[i]->lastPresentResult = VK_NOT_READY;
+                else if (res != VK_TIMEOUT && res != VK_NOT_READY)
+                    Flight::fatal("unrecoverable acquire");
+                vkSwapchains.clear();
+                Flight::failedAcquire = true;
+                return;
+            }
+            waitCameraFences(_gpuDevice->vkDevice, 1, &fence);
+            if (vkSwapchainIndices[i] >= gpuSwapchains[i]->swapchainImages.size()) Flight::fatal("acquire image");
+            auto *surface = static_cast<CCVKSwapchain *>(swapchains[0]);
+            Flight::acquire({this, _queue, surface, getCommandBuffer(), pool, _gpuDevice->curBackBufferIndex});
+            if (!Flight::acquired.serial) Flight::fatal("lost acquisition identity");
+            Flight::imageSerial = Flight::acquired.serial;
+            Flight::cancelImage = &VKClientFrame::cancel;
+            VKClientFrame::active = {this, surface, queue, vkSwapchains[i], surface->getGeneration(),
+                                     vkSwapchainIndices[i], _gpuDevice->curBackBufferIndex, fence,
+                                     VK_NULL_HANDLE, 0, res == VK_SUBOPTIMAL_KHR};
+        } else
+#endif
+        {
+            VkSemaphore acquireSemaphore = _gpuSemaphorePool->alloc();
+            VkResult res = vkAcquireNextImageKHR(_gpuDevice->vkDevice, vkSwapchains[i], ~0ULL,
+                                                 acquireSemaphore, VK_NULL_HANDLE, &vkSwapchainIndices[i]);
+            CC_ASSERT(res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR);
+            queue->gpuQueue()->lastSignaledSemaphores.push_back(acquireSemaphore);
+        }
         gpuSwapchains[i]->curImageIndex = vkSwapchainIndices[i];
-        queue->gpuQueue()->lastSignaledSemaphores.push_back(acquireSemaphore);
 
         vkAcquireBarriers[i].image = gpuSwapchains[i]->swapchainImages[vkSwapchainIndices[i]];
         vkPresentBarriers[i].image = gpuSwapchains[i]->swapchainImages[vkSwapchainIndices[i]];
     }
 
-    if (this->_options.enableBarrierDeduce) {
-        _gpuTransportHub->checkIn(
-            [&](const CCVKGPUCommandBuffer *gpuCommandBuffer) {
-                vkCmdPipelineBarrier(gpuCommandBuffer->vkCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                     0, 0, nullptr, 0, nullptr, utils::toUint(vkSwapchains.size()), vkAcquireBarriers.data());
-            },
-            false, false);
-
-        _gpuTransportHub->checkIn(
-            [&](const CCVKGPUCommandBuffer *gpuCommandBuffer) {
-                vkCmdPipelineBarrier(gpuCommandBuffer->vkCommandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                     0, 0, nullptr, 0, nullptr, utils::toUint(vkSwapchains.size()), vkPresentBarriers.data());
-            },
-            false, true);
+    if (_options.enableBarrierDeduce) {
+#if CC_S3_DIRECT_CLIENT
+        if (controlled) {
+            VKClientFrame::active.barriers = true;
+            return;
+        }
+#endif
+        recordWindowBarriers(_gpuTransportHub.get());
     }
 }
 
 void CCVKDevice::present() {
+#if CC_S3_DIRECT_CLIENT
+    using Flight = render::ClientFlight;
+    auto &image = VKClientFrame::active;
+    if (Flight::imageSerial) {
+        // A callback, including AfterRender itself, cannot return the image.
+        // Leave retirement to Root after the callback has unwound.
+        if (Flight::presenting != Flight::imageSerial) {
+            Flight::invalidate();
+            return;
+        }
+        if (!Flight::canPresent(Flight::imageSerial) || !image.matches() || image.device != this ||
+            !image.submits || !image.submitted || !gpuFencePool()->size() ||
+            gpuFencePool()->data()[gpuFencePool()->size() - 1] != image.submitted ||
+            vkSwapchains.size() != 1 || vkSwapchainIndices.size() != 1 ||
+            vkSwapchains.front() != image.chain || vkSwapchainIndices.front() != image.image ||
+            !image.queue->gpuQueue()->lastSignaledSemaphores.empty()) {
+            Flight::cancel();
+            return;
+        }
+    } else {
+        Flight::invalidate();
+    }
+#endif
     CC_PROFILE(CCVKDevicePresent);
     bool isGFXDeviceNeedsPresent = _xr ? _xr->isGFXDeviceNeedsPresent(_api) : true;
     auto *queue = static_cast<CCVKQueue *>(_queue);
@@ -682,8 +791,15 @@ void CCVKDevice::present() {
     queue->_numInstances = 0;
     queue->_numTriangles = 0;
 
-    if (!_gpuTransportHub->empty(false)) _gpuTransportHub->packageForFlight(false);
-    if (!_gpuTransportHub->empty(true)) _gpuTransportHub->packageForFlight(true);
+#if CC_S3_DIRECT_CLIENT
+    if (Flight::imageSerial) {
+        VKClientFrame::finishTransfers(); // includes writes from AfterRender
+    } else
+#endif
+    {
+        if (!_gpuTransportHub->empty(false)) _gpuTransportHub->packageForFlight(false);
+        if (!_gpuTransportHub->empty(true)) _gpuTransportHub->packageForFlight(true);
+    }
 
 #if CC_SWAPPY_ENABLED
     // tripple buffer?
@@ -704,8 +820,20 @@ void CCVKDevice::present() {
         presentInfo.pImageIndices = vkSwapchainIndices.data();
 
         VkResult res = !isGFXDeviceNeedsPresent ? VK_SUCCESS : vkCCPresentFunc(queue->gpuQueue()->vkQueue, &presentInfo);
-        for (auto *gpuSwapchain : gpuSwapchains) {
-            gpuSwapchain->lastPresentResult = res;
+#if CC_S3_DIRECT_CLIENT
+        if (Flight::imageSerial) {
+            if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR && res != VK_ERROR_OUT_OF_DATE_KHR)
+                Flight::fatal("present failure");
+            image.surface->gpuSwapchain()->lastPresentResult =
+                res == VK_SUCCESS && !image.suboptimal ? VK_SUCCESS : VK_NOT_READY;
+            VKClientFrame::release(res != VK_ERROR_OUT_OF_DATE_KHR);
+            Flight::imageSerial = 0;
+        } else
+#endif
+        {
+            for (auto *gpuSwapchain : gpuSwapchains) {
+                gpuSwapchain->lastPresentResult = res;
+            }
         }
     }
 
@@ -713,8 +841,15 @@ void CCVKDevice::present() {
 
     uint32_t fenceCount = gpuFencePool()->size();
     if (fenceCount) {
-        VK_CHECK(vkWaitForFences(_gpuDevice->vkDevice, fenceCount,
-                                 gpuFencePool()->data(), VK_TRUE, DEFAULT_TIMEOUT));
+#if CC_S3_DIRECT_CLIENT
+        if (pairedQueue()) {
+            waitCameraFences(_gpuDevice->vkDevice, fenceCount, gpuFencePool()->data());
+        } else
+#endif
+        {
+            VK_CHECK(vkWaitForFences(_gpuDevice->vkDevice, fenceCount,
+                                     gpuFencePool()->data(), VK_TRUE, DEFAULT_TIMEOUT));
+        }
     }
 
     gpuFencePool()->reset();
@@ -742,9 +877,21 @@ void CCVKDevice::waitAllFences() {
     }
 
     if (!fences.empty()) {
-        VK_CHECK(vkWaitForFences(_gpuDevice->vkDevice, utils::toUint(fences.size()), fences.data(), VK_TRUE, DEFAULT_TIMEOUT));
+#if CC_S3_DIRECT_CLIENT
+        if (pairedQueue()) {
+            waitCameraFences(_gpuDevice->vkDevice, utils::toUint(fences.size()), fences.data());
+        } else
+#endif
+        {
+            VK_CHECK(vkWaitForFences(_gpuDevice->vkDevice, utils::toUint(fences.size()), fences.data(), VK_TRUE, DEFAULT_TIMEOUT));
+        }
 
         for (auto &fencePool : _gpuFencePools) {
+#if CC_S3_DIRECT_CLIENT
+            // A readback can wait at either callback boundary. Keep the
+            // exact signalled fences and indices until present or retirement.
+            if (VKClientFrame::active.device == this && fencePool.get() == gpuFencePool()) continue;
+#endif
             fencePool->reset();
         }
     }
@@ -840,6 +987,10 @@ void CCVKDevice::initExtensionCapability() {
 }
 
 CommandBuffer *CCVKDevice::createCommandBuffer(const CommandBufferInfo & /*info*/, bool /*hasAgent*/) {
+#if CC_S3_DIRECT_CLIENT
+    // No early reset if another command buffer could still own pool entries.
+    if (_cmdBuff) VKClientFrame::additionalCommands = true;
+#endif
     return ccnew CCVKCommandBuffer;
 }
 

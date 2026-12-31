@@ -25,6 +25,7 @@
 #pragma once
 
 #include "VKStd.h"
+#include "scene/instance-table/ClientFlight.h"
 #include "VKUtils.h"
 #include "base/Log.h"
 #include "base/std/container/unordered_set.h"
@@ -180,6 +181,10 @@ struct CCVKGPUTexture : public CCVKGPUDeviceObject {
 };
 
 struct CCVKGPUTextureView : public CCVKGPUDeviceObject {
+#if CC_S3_DIRECT_CLIENT
+    // IA and descriptor hubs can retain a view after the CPU owner dies.
+    bool cameraOwnerAlive{true};
+#endif
     void shutdown() override;
     void init();
 
@@ -250,6 +255,10 @@ struct CCVKGPUBuffer : public CCVKGPUDeviceObject {
 };
 
 struct CCVKGPUBufferView : public CCVKGPUDeviceObject {
+#if CC_S3_DIRECT_CLIENT
+    // IA and descriptor hubs can retain a view after the CPU owner dies.
+    bool cameraOwnerAlive{true};
+#endif
     void shutdown() override;
     ConstPtr<CCVKGPUBuffer> gpuBuffer;
     uint32_t offset = 0U;
@@ -484,6 +493,23 @@ private:
 /**
  * A simple pool for reusing fences.
  */
+#if CC_S3_DIRECT_CLIENT
+// Cover the existing slot recycling and the transport hub's separate
+// immediate-submit fence. Only the explicitly paired thread uses this policy.
+inline bool pairedQueue() noexcept {
+    return render::ClientFlight::imageSerial ||
+           (scene::instanceTableStartup::onBootstrapThread() && scene::instanceTableStartup::clientPaired());
+}
+inline void waitCameraFences(VkDevice device, uint32_t count, const VkFence *fences) noexcept {
+    VkResult result{};
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        result = vkWaitForFences(device, count, fences, VK_TRUE, 1000000000ULL);
+        if (result != VK_TIMEOUT) break;
+    }
+    if (result != VK_SUCCESS) render::ClientFlight::fatal("slot or transport wait");
+}
+#endif
+
 class CCVKGPUFencePool final {
 public:
     explicit CCVKGPUFencePool(CCVKGPUDevice *device)
@@ -505,7 +531,14 @@ public:
 
         VkFence fence = VK_NULL_HANDLE;
         VkFenceCreateInfo createInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_CHECK(vkCreateFence(_device->vkDevice, &createInfo, nullptr, &fence));
+#if CC_S3_DIRECT_CLIENT
+        if (pairedQueue()) {
+            if (vkCreateFence(_device->vkDevice, &createInfo, nullptr, &fence) != VK_SUCCESS) render::ClientFlight::fatal("fence alloc");
+        } else
+#endif
+        {
+            VK_CHECK(vkCreateFence(_device->vkDevice, &createInfo, nullptr, &fence));
+        }
         _fences.push_back(fence);
         _count++;
 
@@ -514,10 +547,27 @@ public:
 
     void reset() {
         if (_count) {
-            VK_CHECK(vkResetFences(_device->vkDevice, _count, _fences.data()));
+#if CC_S3_DIRECT_CLIENT
+            if (pairedQueue()) {
+                if (vkResetFences(_device->vkDevice, _count, _fences.data()) != VK_SUCCESS) render::ClientFlight::fatal("pool reset");
+            } else
+#endif
+            {
+                VK_CHECK(vkResetFences(_device->vkDevice, _count, _fences.data()));
+            }
             _count = 0;
         }
     }
+
+#if CC_S3_DIRECT_CLIENT
+    // The operation never entered the device. Never wait on this fence.
+    void withdraw(VkFence fence) {
+        if (!_count || _fences[_count - 1] != fence ||
+            vkGetFenceStatus(_device->vkDevice, fence) != VK_NOT_READY)
+            render::ClientFlight::fatal("withdraw unaccepted operation");
+        --_count;
+    }
+#endif
 
     VkFence *data() {
         return _fences.data();
@@ -766,7 +816,15 @@ public:
                 }
             }
             if (needsReset) {
-                VK_CHECK(vkResetCommandPool(_device->vkDevice, pool.vkCommandPool, 0));
+#if CC_S3_DIRECT_CLIENT
+                if (pairedQueue()) {
+                    if (vkResetCommandPool(_device->vkDevice, pool.vkCommandPool, 0) != VK_SUCCESS)
+                        render::ClientFlight::fatal("command pool reset");
+                } else
+#endif
+                {
+                    VK_CHECK(vkResetCommandPool(_device->vkDevice, pool.vkCommandPool, 0));
+                }
             }
         }
     }
@@ -1285,19 +1343,45 @@ public:
             commandBufferPool->request(cmdBuff);
             VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            VK_CHECK(vkBeginCommandBuffer(cmdBuff->vkCommandBuffer, &beginInfo));
+#if CC_S3_DIRECT_CLIENT
+            if (pairedQueue()) {
+                if (vkBeginCommandBuffer(cmdBuff->vkCommandBuffer, &beginInfo) != VK_SUCCESS) render::ClientFlight::fatal("transport begin");
+            } else
+#endif
+            {
+                VK_CHECK(vkBeginCommandBuffer(cmdBuff->vkCommandBuffer, &beginInfo));
+            }
         }
 
         record(cmdBuff);
 
         if (immediateSubmission) {
-            VK_CHECK(vkEndCommandBuffer(cmdBuff->vkCommandBuffer));
+#if CC_S3_DIRECT_CLIENT
+            if (pairedQueue()) {
+                if (vkEndCommandBuffer(cmdBuff->vkCommandBuffer) != VK_SUCCESS) render::ClientFlight::fatal("transport end");
+            } else
+#endif
+            {
+                VK_CHECK(vkEndCommandBuffer(cmdBuff->vkCommandBuffer));
+            }
             VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             submitInfo.commandBufferCount = 1;
             submitInfo.pCommandBuffers = &cmdBuff->vkCommandBuffer;
-            VK_CHECK(vkQueueSubmit(_queue->vkQueue, 1, &submitInfo, _fence));
-            VK_CHECK(vkWaitForFences(_device->vkDevice, 1, &_fence, VK_TRUE, DEFAULT_TIMEOUT));
-            vkResetFences(_device->vkDevice, 1, &_fence);
+#if CC_S3_DIRECT_CLIENT
+            if (pairedQueue()) {
+                if (!_fence || vkGetFenceStatus(_device->vkDevice, _fence) != VK_NOT_READY ||
+                    vkQueueSubmit(_queue->vkQueue, 1, &submitInfo, _fence) != VK_SUCCESS)
+                    render::ClientFlight::fatal("transport submit");
+                waitCameraFences(_device->vkDevice, 1, &_fence);
+                if (vkResetFences(_device->vkDevice, 1, &_fence) != VK_SUCCESS)
+                    render::ClientFlight::fatal("transport reset");
+            } else
+#endif
+            {
+                VK_CHECK(vkQueueSubmit(_queue->vkQueue, 1, &submitInfo, _fence));
+                VK_CHECK(vkWaitForFences(_device->vkDevice, 1, &_fence, VK_TRUE, DEFAULT_TIMEOUT));
+                vkResetFences(_device->vkDevice, 1, &_fence);
+            }
             commandBufferPool->yield(cmdBuff);
             cmdBuff->vkCommandBuffer = VK_NULL_HANDLE;
         }
@@ -1308,7 +1392,14 @@ public:
 
         VkCommandBuffer vkCommandBuffer = cmdBuff->vkCommandBuffer;
         if (vkCommandBuffer) {
-            VK_CHECK(vkEndCommandBuffer(vkCommandBuffer));
+#if CC_S3_DIRECT_CLIENT
+            if (pairedQueue()) {
+                if (vkEndCommandBuffer(vkCommandBuffer) != VK_SUCCESS) render::ClientFlight::fatal("transport package");
+            } else
+#endif
+            {
+                VK_CHECK(vkEndCommandBuffer(vkCommandBuffer));
+            }
             _device->getCommandBufferPool()->yield(cmdBuff);
         }
         return vkCommandBuffer;

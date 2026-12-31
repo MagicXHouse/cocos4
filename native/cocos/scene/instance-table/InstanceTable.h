@@ -75,6 +75,9 @@ public:
     // A zero tableId reports failure. A successful insertion starts uninitialized.
     [[nodiscard]] Handle insert(const void *owner);
     [[nodiscard]] bool contains(Handle handle) const noexcept;
+    // Outside prepare/read only. Compare the registered address by value.
+    // The caller protects the object's lifetime; this grants no borrow.
+    [[nodiscard]] bool matchesOwner(Handle handle, const void *expectedOwner) const noexcept;
     // A complete point write sets Initialized. Identity and owner stay fixed.
     [[nodiscard]] bool write(Handle handle, const Data &data) noexcept;
     [[nodiscard]] bool erase(Handle handle) noexcept;
@@ -93,12 +96,24 @@ public:
     [[nodiscard]] const void *nextOwner(const Preparation &work) const noexcept;
     [[nodiscard]] uint64_t capacityBytes() const noexcept;
     [[nodiscard]] bool beginPrepare(Preparation &work) noexcept;
+    // Check registrations in any order against independently supplied owners.
+    // The first successful prepareRow disables lookup for the rest of this
+    // batch, even if it writes no bytes. This check never advances the cursor.
+    // The returned row expires on abort or publication.
+    // Failure leaves outRow unchanged.
+    [[nodiscard]] bool resolveForPrepare(const Preparation &work, Handle handle, const void *expectedOwner,
+                                         uint32_t &outRow) const noexcept;
     [[nodiscard]] bool prepareRow(Preparation &work, uint32_t row, const void *owner, const Data &data) noexcept;
     [[nodiscard]] bool abortPrepare(Preparation &work) noexcept;
     [[nodiscard]] ReadTicket publishAndRead(Preparation &work) noexcept;
 
     // Copy a checked range into caller storage. End the borrow before any
     // external call or destruction. Row indices and owner borrows expire then.
+    // Resolve the independently registered full handle and owner again in
+    // this read. A returned dense row expires at endRead. Failure preserves it.
+    [[nodiscard]] bool hasReadRows(const ReadTicket &ticket, uint32_t count) const noexcept;
+    [[nodiscard]] bool resolveForRead(const ReadTicket &ticket, Handle handle, const void *expectedOwner,
+                                      uint32_t &outRow) const noexcept;
     [[nodiscard]] bool readRows(const ReadTicket &ticket, uint32_t first, uint32_t count, ReadRow *out) const noexcept;
     [[nodiscard]] bool readHandle(const ReadTicket &ticket, Handle handle, ReadRow &out) const noexcept;
     [[nodiscard]] bool endRead(const ReadTicket &ticket) noexcept;

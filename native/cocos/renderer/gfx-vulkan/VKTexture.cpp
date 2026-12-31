@@ -101,6 +101,9 @@ void CCVKTexture::createTextureView(bool initGPUTextureView) {
 }
 
 void CCVKTexture::doDestroy() {
+#if CC_S3_DIRECT_CLIENT
+    if (_gpuTextureView) _gpuTextureView->cameraOwnerAlive = false;
+#endif
     _gpuTexture = nullptr;
     _gpuTextureView = nullptr;
 }

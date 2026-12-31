@@ -43,6 +43,28 @@
 #include "cocos/scene/RenderScene.h"
 #include "cocos/scene/Skybox.h"
 #include "details/GslUtils.h"
+#include "base/RenderInstanceTableConfig.h"
+#if CC_USE_RENDER_INSTANCE_TABLE
+#include "scene/instance-table/CameraAdmission.h"
+#include "scene/instance-table/InstanceTableStartup.h"
+#include "ClientCameraSource.h"
+#if defined(CC_SERVER_MODE)
+#include "cocos/renderer/gfx-empty/EmptyDevice.h"
+#include "cocos/renderer/gfx-empty/EmptyCommandBuffer.h"
+#include "cocos/renderer/gfx-empty/EmptyDescriptorSet.h"
+#include "cocos/renderer/gfx-empty/EmptyInputAssembler.h"
+#include "cocos/renderer/gfx-empty/EmptyQueue.h"
+#include "cocos/renderer/gfx-empty/EmptyShader.h"
+#include "cocos/renderer/gfx-empty/EmptyTexture.h"
+#include "core/Root.h"
+#include "NativeRenderGraphUtils.h"
+#include "scene/instance-table/SceneInstances.h"
+#endif
+#endif
+#if CC_USE_RENDER_INSTANCE_TABLE && CC_USE_RENDER_BASELINE
+#include <cstdio>
+#include "render-baseline/BaselineRecorder.h"
+#endif
 
 namespace cc {
 
@@ -444,6 +466,9 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
         }
 
         // PerPass DescriptorSet
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (CameraAdmission::intact(ctx.context.sceneCulling))
+#endif
         tryBindPassDescriptorSet(vertID);
 
         // Statistics
@@ -671,22 +696,54 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
         } else {
             ctx.viewportStack.emplace_back();
         }
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (!CameraAdmission::intact(ctx.context.sceneCulling)) return;
+#endif
         tryBindPassDescriptorSet(vertID);
         tryBindQueueDescriptorSets(vertID);
     }
     void begin(const SceneData& sceneData, RenderGraph::vertex_descriptor sceneID) const { // NOLINT(readability-convert-member-functions-to-static)
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (!CameraAdmission::intact(ctx.context.sceneCulling)) return;
+#endif
         const auto* const camera = sceneData.camera;
         CC_EXPECTS(camera);
 
         tryBindPassDescriptorSet(sceneID);
         tryBindQueueDescriptorSets(sceneID);
 
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (!CameraAdmission::intact(ctx.context.sceneCulling)) return;
+#endif
         const auto* scene = camera->getScene();
         const auto& queueDesc = ctx.context.sceneCulling.renderQueueQueryIndex.at(sceneID);
         const auto& queue = ctx.context.sceneCulling.renderQueues[queueDesc.renderQueueTarget.value];
 
+#if CC_USE_RENDER_INSTANCE_TABLE && CC_USE_RENDER_BASELINE
+        // Count a completed call even if it lost admission before the trace.
+        const bool traceConsumption = CameraAdmission::consuming(ctx.context.sceneCulling) &&
+            (CameraAdmission::report(ctx.context.sceneCulling) ||
+             cc::scene::instanceTableStartup::status().state == cc::scene::instanceTableStartup::State::Verify ||
+             cc::scene::instanceTableStartup::status().state == cc::scene::instanceTableStartup::State::Candidate) &&
+            baseline::isCorrectnessEnabled();
+#endif
         queue.recordCommands(
             ctx.cmdBuff, ctx.currentPass, ctx.subpassIndex, sceneData.flags);
+#if CC_USE_RENDER_INSTANCE_TABLE && CC_USE_RENDER_BASELINE
+        if (traceConsumption) {
+            std::fprintf(stderr, "S3 consume %llu %u %u %u %u %u\n",
+                         static_cast<unsigned long long>(ctx.context.nextFenceValue), sceneID,
+                         queueDesc.frustumCulledResultID.value, queueDesc.lightBoundsCulledResultID.value,
+                         queueDesc.renderQueueTarget.value, unsigned(sceneData.flags));
+        }
+#endif
+#if CC_USE_RENDER_INSTANCE_TABLE
+#if CC_S3_DIRECT_CLIENT
+        if (ClientFlight::imageSerial) ClientFlight::outcome = ClientFlight::Outcome::Prefix;
+#endif
+        if (auto *report = CameraAdmission::report(ctx.context.sceneCulling)) ++report->recordings;
+        if (!CameraAdmission::intact(ctx.context.sceneCulling)) return;
+#endif
 
 #if CC_USE_GEOMETRY_RENDERER
         const auto& renderData = ctx.g.getData(sceneID);
@@ -748,16 +805,47 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
     }
 
     void drawBlit(const Blit& blit) const {
+#if CC_S3_DIRECT_CLIENT
+        if (auto *frame = ClientCameraFrame::current; frame && frame->needsQuad) {
+            // The post-process proof fixes the pass, queue and quad vertices.
+            // Resolve exactly the last global set bound by their visitors.
+            const auto &sets = ctx.ppl->nativeContext.graphNodeDescriptorSets;
+            const gfx::DescriptorSet *bound = nullptr;
+            for (const auto id : {8U, 7U, 6U}) {
+                const auto it = sets.find(DescriptorSetKey{id, UpdateFrequency::PER_PASS});
+                if (it == sets.end()) continue;
+                bound = it->second;
+                break;
+            }
+            const auto &name = ctx.g.value(RasterPass_{}, 6).computeViews.begin()->first;
+            const auto input = ctx.resourceGraph.find(name);
+            auto *texture = ctx.resourceGraph.value(ManagedTexture_{}, input).texture.get();
+            if (!frame->producerStored || !clientCamera::DirectDevice::sampled(bound, frame->quadBinding, texture)) {
+                frame->invalidate();
+                return;
+            }
+        }
+#endif
         CC_EXPECTS(blit.material);
         CC_EXPECTS(blit.material->getPasses());
         // get pass
         auto& pass = *blit.material->getPasses()->at(static_cast<size_t>(blit.passID));
         // get shader
-        auto& shader = *pass.getShaderVariant();
+        auto *variant = pass.getShaderVariant();
+#if CC_S3_DIRECT_CLIENT
+        if (!variant && ClientCameraFrame::current) {
+            ClientCameraFrame::current->invalidate();
+            return;
+        }
+#endif
+        auto& shader = *variant;
         // get pso
         auto* pso = pipeline::PipelineStateManager::getOrCreatePipelineState(
             &pass, &shader, ctx.context.fullscreenQuad.quadIA.get(), ctx.currentPass, ctx.subpassIndex);
         if (!pso) {
+#if CC_S3_DIRECT_CLIENT
+            if (ClientCameraFrame::current) ClientCameraFrame::current->invalidate();
+#endif
             return;
         }
         // execution
@@ -772,6 +860,9 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
             static_cast<uint32_t>(pipeline::SetIndex::MATERIAL), pass.getDescriptorSet());
         ctx.cmdBuff->bindInputAssembler(ctx.context.fullscreenQuad.quadIA.get());
         ctx.cmdBuff->draw(ctx.context.fullscreenQuad.quadIA.get());
+#if CC_S3_DIRECT_CLIENT
+        if (ClientCameraFrame::current) ClientCameraFrame::current->drewQuad = true;
+#endif
     }
 
     void begin(const Blit& blit, RenderGraph::vertex_descriptor vertID) const {
@@ -1064,7 +1155,10 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
 #if CC_DEBUG
                 ctx.cmdBuff->beginMarker(makeMarkerInfo(ctx.g.getName(vertID).c_str(), RASTER_COLOR));
 #endif
-                mountResources(pass);
+#if CC_S3_DIRECT_CLIENT
+                if (mountedWindow != &pass)
+#endif
+                    mountResources(pass);
 
                 ctx.ppl->prepareDescriptorSets(*ctx.cmdBuff, ctx.fgd, vertID);
 
@@ -1117,6 +1211,23 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
             vertID,
             [&](const RasterPass& pass) {
                 end(pass, vertID);
+#if CC_S3_DIRECT_CLIENT
+                // Only visited passes count. A later discard supersedes an
+                // earlier store. Never infer execution from vertex order.
+                if (auto *frame = ClientCameraFrame::current) {
+                    if (frame->needsQuad && vertID == 0) frame->producerStored = true;
+                    for (const auto &entry : pass.rasterViews) {
+                        if (entry.second.accessType == AccessType::READ) continue;
+                        const auto id = ctx.resourceGraph.find(entry.first);
+                        if (id == ResourceGraph::null_vertex() || !ctx.resourceGraph.holds<Swapchain_>(id)) continue;
+                        const auto &out = ctx.resourceGraph.value(Swapchain_{}, id);
+                        if (!out.isDepthStencil && out.swapchain == ctx.ppl->swapchain) {
+                            frame->windowStored = entry.second.storeOp == gfx::StoreOp::STORE &&
+                                                  ctx.g.getData(vertID).custom.empty();
+                        }
+                    }
+                }
+#endif
                 rearBarriers(vertID);
 #if CC_DEBUG
                 ctx.cmdBuff->endMarker();
@@ -1154,6 +1265,9 @@ struct RenderGraphVisitor : graph::DefaultDfsVisitor {
     }
 
     RenderGraphVisitorContext& ctx;
+#if CC_S3_DIRECT_CLIENT
+    const RasterPass* mountedWindow{};
+#endif
 };
 
 struct RenderGraphCullVisitor : graph::DefaultDfsVisitor {
@@ -1279,9 +1393,329 @@ void collectStatistics(const NativePipeline& ppl, PipelineStatistics& stats) {
     }
 }
 
+#if CC_USE_RENDER_INSTANCE_TABLE && defined(CC_SERVER_MODE)
+// Only a closed native builder in this translation unit can supply a
+// source. The public JS-built graph has no such issuer. A matching shape,
+// bootstrap flag or callback name alone never proves exclusive ownership.
+struct FixedCameraSource final {
+    const NativePipeline &pipeline;
+    const scene::RenderScene &scene;
+    const scene::Camera &camera;
+    uint32_t passes;
+    CameraDispatch *dispatch{};
+    const NativeCameraPass::View *views{};
+    const scene::Model *skybox{};
+    const gfx::Texture *outputs[3]{};
+
+    bool resourcesReady() const noexcept;
+
+    static thread_local const FixedCameraSource *pending;
+
+    bool accepts(const NativePipeline &ppl, const RenderGraph &rg) const noexcept {
+        if (!scene::instanceTableStartup::status().active() ||
+            !ppl.device || ppl.device != gfx::EmptyDevice::getInstance() ||
+            &pipeline != &ppl || &rg != &ppl.renderGraph ||
+            (dispatch ? (!views || !passes || passes > 3) : (passes != 2 && passes != 3)) ||
+            rg.num_vertices() != passes * 3 || ppl.profiler) return false;
+        if (!closed(ppl)) return false;
+        if (dispatch) {
+            const auto *root = Root::getInstance();
+            if (!root || root->getPipeline() != &ppl ||
+                std::find(root->getScenes().begin(), root->getScenes().end(), &scene) == root->getScenes().end() ||
+                !scene::SceneInstances::readyForCamera(scene)) return false;
+        } else if (scene::instanceTableStartup::status().state == scene::instanceTableStartup::State::Candidate) {
+            return false; // the fixture issuer cannot select a production route
+        }
+
+        return matches(rg);
+    }
+
+    static bool closed(const NativePipeline &ppl) noexcept {
+        const auto &hooks = ppl.custom;
+        if (hooks.currentContext || !hooks.contexts.empty() || !hooks.renderPasses.empty() ||
+            !hooks.renderSubpasses.empty() || !hooks.computePasses.empty() || !hooks.computeSubpasses.empty() ||
+            !hooks.renderQueues.empty() || !hooks.renderCommands.empty()) return false;
+
+        return true;
+    }
+
+    bool matches(const RenderGraph &rg) const noexcept {
+        // Collection includes vertices later pruned by the dispatcher.
+        for (uint32_t i = 0; i != passes * 3; i += 3) {
+            if (!rg.holds<RasterPass_>(i) || !rg.holds<Queue_>(i + 1) || !rg.holds<Scene_>(i + 2) ||
+                rg.get_parent(i) != RenderGraph::null_vertex() || rg.get_parent(i + 1) != i ||
+                rg.get_parent(i + 2) != i + 1 ||
+                !rg.getData(i).custom.empty() || !rg.getData(i + 1).custom.empty() ||
+                !rg.getData(i + 2).custom.empty()) return false;
+            const auto &pass = rg.value(RasterPass_{}, i);
+            const auto &queue = rg.value(Queue_{}, i + 1);
+            if (pass.showStatistics || pass.rasterViews.size() != 1 || !pass.computeViews.empty() ||
+                !pass.textures.empty() || pass.subpassGraph.num_vertices() ||
+                queue.hint != QueueHint::RENDER_TRANSPARENT ||
+                queue.phaseID != rg.value(Queue_{}, 1).phaseID ||
+                queue.passLayoutID != rg.value(Queue_{}, 1).passLayoutID) return false;
+            const auto &data = rg.value(Scene_{}, i + 2);
+            const auto *expected = views ? views[i / 3].camera : &camera;
+            if (dispatch) {
+                const auto &cameras = scene.getCameras();
+                if (std::find(cameras.begin(), cameras.end(), expected) == cameras.end() ||
+                    !expected || !expected->getNode()) return false;
+            }
+            if (data.scene != &scene || data.camera != expected || !expected || expected->getScene() != &scene ||
+                data.light.light || data.light.probe ||
+                data.light.level || data.light.culledByLight || data.shadingLight || data.flags != SceneFlags::BLEND ||
+                data.cullingFlags != CullingFlags::CAMERA_FRUSTUM) return false;
+        }
+        const auto *octree = scene.getOctree();
+        return (!octree || !octree->isEnabled()) && camera.getScene() == &scene;
+    }
+};
+thread_local const FixedCameraSource *FixedCameraSource::pending{};
+
+// A synchronous EmptyDevice draw has no outstanding device work on return.
+// Reject arbitrary implementations, instancing and deferred transform updates.
+// The closed root -> scene -> model -> submodel ownership chain, the owning
+// pass/shader arrays and the registered target textures span the whole call.
+// This relies on exclusive execution, never on an extra ref defeating destroy().
+bool drawable(const scene::Model &model) noexcept {
+    if (typeid(model) != typeid(scene::Model) || !model.isInited()) return false;
+    if (model.getNode() && !model.getWorldBounds()) {
+        // computeSortingDepth reads the transform, which can be rebound
+        // independently of the visibility node after registration.
+        const auto *transform = model.getTransform();
+        if (model.getNode()->isTransformDirty() ||
+            (!model.getSubModels().empty() && (!transform || transform->isTransformDirty()))) return false;
+    }
+    for (const auto &owned : model.getSubModels()) {
+        const auto *sub = owned.get();
+        if (!sub || typeid(*sub) != typeid(scene::SubModel) || sub->getOwner() != &model ||
+            !dynamic_cast<gfx::EmptyInputAssembler *>(sub->getInputAssembler()) ||
+            sub->getInputAssembler()->getVertexBuffers().empty() ||
+            !dynamic_cast<gfx::EmptyDescriptorSet *>(sub->getDescriptorSet()) ||
+            !sub->getDescriptorSet()->getLayout()) return false;
+        const auto &passes = sub->getPasses();
+        if (!passes || passes->size() != sub->getShaders().size()) return false;
+        for (uint32_t i = 0; i < passes->size(); ++i) {
+            const auto *pass = (*passes)[i].get();
+            if (!pass || typeid(*pass) != typeid(scene::Pass) ||
+                pass->getBatchingScheme() != scene::BatchingSchemes::NONE ||
+                !dynamic_cast<gfx::EmptyDescriptorSet *>(pass->getDescriptorSet()) ||
+                !pass->getDescriptorSet()->getLayout() ||
+                !dynamic_cast<gfx::EmptyShader *>(sub->getShader(i)) ||
+                sub->getShader(i)->getStages().empty()) return false;
+        }
+    }
+    return true;
+}
+
+bool readyDevice(const NativePipeline &ppl) noexcept {
+    const auto &commands = ppl.getCommandBuffers();
+    if (!ppl.device || ppl.device != gfx::EmptyDevice::getInstance() ||
+        !dynamic_cast<gfx::EmptyQueue *>(ppl.device->getQueue()) || commands.size() != 1 ||
+        commands.front() != ppl.device->getCommandBuffer() ||
+        !dynamic_cast<gfx::EmptyCommandBuffer *>(commands.front())) return false;
+    return true;
+}
+
+const gfx::Texture *colorTexture(const ResourceGraph &resources, ResourceGraph::vertex_descriptor id) noexcept {
+    const auto *texture = resources.value(PersistentTexture_{}, id).texture.get();
+    const auto &desc = resources.getDesc(id);
+    if (!dynamic_cast<const gfx::EmptyTexture *>(texture) || texture->isTextureView() ||
+        !desc.width || !desc.height || !texture->getSize() ||
+        desc.flags != ResourceFlags::COLOR_ATTACHMENT || desc.viewType != gfx::TextureType::TEX2D ||
+        desc.width != texture->getWidth() || desc.height != texture->getHeight() ||
+        desc.format != texture->getFormat() || texture->getInfo().samples != gfx::SampleCount::X1 ||
+        (texture->getInfo().usage & gfx::TextureUsageBit::COLOR_ATTACHMENT) == gfx::TextureUsageBit::NONE) return nullptr;
+    return texture;
+}
+
+// Recheck the original owning list and draw inputs independently of any
+// candidate verdict. Called only within the closed synchronous invocation.
+bool FixedCameraSource::resourcesReady() const noexcept {
+    if (!readyDevice(pipeline) || !pipeline.pipelineSceneData || !pipeline.programLibrary) return false;
+    const auto *sky = pipeline.pipelineSceneData->getSkybox();
+    if ((sky && sky->isEnabled() ? sky->getModel() : nullptr) != skybox ||
+        (skybox && !drawable(*skybox))) return false;
+    for (const auto &model : scene.getModels()) {
+        if (!model || model->getScene() != &scene || !drawable(*model)) return false;
+    }
+    const auto &resources = pipeline.resourceGraph;
+    for (uint32_t i = 0; i < passes; ++i) {
+        const auto &pass = pipeline.renderGraph.value(RasterPass_{}, i * 3);
+        const auto id = resources.find(pass.rasterViews.begin()->first);
+        if (id == ResourceGraph::null_vertex() || !resources.holds<PersistentTexture_>(id) ||
+            colorTexture(resources, id) != outputs[i]) return false;
+    }
+    return true;
+}
+#endif
+
 } // namespace
 
+#if CC_USE_RENDER_INSTANCE_TABLE
+CameraDispatch NativeCameraPass::execute(NativePipeline &ppl, const scene::RenderScene &scene,
+                                         const View *views, uint32_t count) {
+    CameraDispatch result;
+#if CC_S3_DIRECT_CLIENT
+    if (auto *outer = CameraAdmission::current; outer && outer->dispatch) {
+        outer->interrupt();
+        result.reason = CameraDispatch::Reason::Nested;
+        return result;
+    }
+#endif
+#if defined(CC_SERVER_MODE)
+    using Reason = CameraDispatch::Reason;
+    using State = scene::instanceTableStartup::State;
+    result.reason = Reason::Inactive;
+    if (!scene::instanceTableStartup::onBootstrapThread() || !scene::SceneInstances::active()) return result;
+    result.reason = Reason::Nested;
+    if (CameraAdmission::current || FixedCameraSource::pending) {
+        if (CameraAdmission::current) CameraAdmission::current->interrupt();
+        return result;
+    }
+    result.reason = Reason::UnsupportedDevice;
+    if (!readyDevice(ppl)) return result;
+
+    result.reason = Reason::CustomWork;
+    if (ppl.profiler || !FixedCameraSource::closed(ppl) || !ppl.programLibrary || !ppl.pipelineSceneData ||
+        ppl.renderGraph.num_vertices() || !ppl.builtinCSMs.empty() ||
+        ppl.nativeContext.sceneCulling.numRenderQueues) return result;
+    auto &layout = ppl.programLibrary->layoutGraph;
+    const auto pass = layout.locate("default");
+    if (pass == LayoutGraphData::null_vertex() ||
+        layout.locate_child(pass, "default") == LayoutGraphData::null_vertex()) return result;
+
+    result.reason = Reason::InvalidScene;
+    const auto *root = Root::getInstance();
+    if (!root || root->getPipeline() != &ppl || typeid(scene) != typeid(scene::RenderScene) ||
+        std::find(root->getScenes().begin(), root->getScenes().end(), &scene) == root->getScenes().end() ||
+        !scene::SceneInstances::readyForCamera(scene) || (scene.getOctree() && scene.getOctree()->isEnabled()) ||
+        !views || !count || count > 3) return result;
+    for (const auto &model : scene.getModels()) {
+        if (!model || model->getScene() != &scene || !drawable(*model)) return result;
+    }
+    const auto *sky = ppl.pipelineSceneData->getSkybox();
+    if (sky && sky->isEnabled() && sky->getModel() && !drawable(*sky->getModel())) return result;
+
+    const auto &resources = ppl.resourceGraph;
+    ResourceGraph::vertex_descriptor targets[3]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        result.reason = Reason::InvalidScene;
+        const auto *camera = views[i].camera;
+        const auto &cameras = scene.getCameras();
+        if (!camera || std::find(cameras.begin(), cameras.end(), camera) == cameras.end() ||
+            typeid(*camera) != typeid(scene::Camera) || camera->getScene() != &scene || !camera->getNode()) return result;
+        result.reason = Reason::InvalidTarget;
+        if (!views[i].colorTarget || !*views[i].colorTarget) return result;
+        const auto id = resources.find(views[i].colorTarget);
+        if (id == ResourceGraph::null_vertex() || !resources.holds<PersistentTexture_>(id)) return result;
+        const auto *texture = colorTexture(resources, id);
+        if (!texture) return result;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (resources.value(PersistentTexture_{}, targets[j]).texture.get() == texture) return result;
+        }
+        targets[i] = id;
+    }
+
+    // Build the only accepted graph here. It is never exposed to a caller
+    // between creation and submission. Restore even on early rejection.
+    struct Restore {
+        NativePipeline &pipeline;
+        RenderGraph saved;
+        ~Restore() {
+            FixedCameraSource::pending = nullptr;
+            pipeline.nativeContext.sceneCulling.clear();
+            pipeline.renderGraph = std::move(saved);
+        }
+    } restore{ppl, std::move(ppl.renderGraph)};
+    auto &graph = ppl.renderGraph;
+    graph = RenderGraph(ppl.get_allocator());
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &desc = resources.getDesc(targets[i]);
+        auto [pid, lid] = addRenderPassVertex(graph, layout, desc.width, desc.height, 1, 0, "default");
+        NativeRenderPassBuilder builder(&ppl, &graph, pid, &layout, lid);
+        builder.addRenderTarget(views[i].colorTarget, gfx::LoadOp::CLEAR, gfx::StoreOp::STORE, gfx::Color{});
+        std::unique_ptr<RenderQueueBuilder> queue(builder.addQueue(QueueHint::RENDER_TRANSPARENT, "default", ""));
+        const auto parent = graph.num_vertices() - 1;
+        graph.add_vertex(Scene_{}, std::piecewise_construct,
+                         std::make_tuple(&scene, views[i].camera, SceneFlags::BLEND),
+                         std::forward_as_tuple("scene"), std::tuple<>(), std::tuple<>(), std::tuple<>(), parent);
+    }
+    FixedCameraSource source{ppl, scene, *views[0].camera, count, &result, views};
+    source.skybox = sky && sky->isEnabled() ? sky->getModel() : nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        source.outputs[i] = resources.value(PersistentTexture_{}, targets[i]).texture.get();
+    }
+    result.reason = Reason::NoAdmission;
+    if (!source.accepts(ppl, graph)) return result;
+    const auto state = scene::instanceTableStartup::status().state;
+    result.reason = state == State::Candidate ? Reason::Candidate :
+                    state == State::Verify ? Reason::Verify : Reason::Maintain;
+    FixedCameraSource::pending = &source;
+    ppl.executeRenderGraph(graph);
+    result.executed = true;
+#endif
+    return result;
+}
+#endif
+
 void NativePipeline::executeRenderGraph(const RenderGraph& rg) {
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+    if (auto *outer = CameraAdmission::current; outer && outer->dispatch) {
+        outer->interrupt();
+        return; // never clear or replace a live native queue
+    }
+    CameraAdmission admission(*this, rg, nativeContext.sceneCulling);
+#if CC_S3_DIRECT_CLIENT
+    clientCamera::Source client;
+    const auto plan = client.prepare(*this, rg);
+    const bool eligible = plan == clientCamera::Decision::Ready;
+#if CC_USE_RENDER_BASELINE
+    struct Trace {
+        const clientCamera::Source &source;
+        clientCamera::Decision plan;
+        ~Trace() {
+            if (!source.frame || !baseline::isCorrectnessEnabled()) return;
+            const auto &r = source.result;
+            std::fprintf(stderr, "S3 client generation=%llu plan=%u reason=%u selected=%u old=%u compared=%u "
+                                 "rejected=%u aborted=%u queues=%u recorded=%u completed=%u\n",
+                         static_cast<unsigned long long>(source.frame->generation), static_cast<unsigned>(plan),
+                         static_cast<unsigned>(r.reason), r.selected, r.oldScans, r.compared, r.rejected,
+                         static_cast<unsigned>(r.aborted), r.queues, r.recordings, source.flight.completed);
+        }
+    } trace{client, plan};
+#endif
+    if (plan == clientCamera::Decision::Invalid) return;
+    if (eligible) {
+        using State = scene::instanceTableStartup::State;
+        client.result.reason = scene::instanceTableStartup::status().state == State::Candidate
+            ? CameraDispatch::Reason::Candidate : CameraDispatch::Reason::Verify;
+        client.result.executed = true;
+        admission.dispatch = &client.result;
+        admission.source = &client;
+        admission.validate = [](const void *token, const NativePipeline &p, const RenderGraph &g, bool resources) noexcept {
+            const auto &owner = *static_cast<const clientCamera::Source *>(token);
+            return owner.accepts(p, g) && (!resources || owner.resources(true) == clientCamera::Decision::Ready);
+        };
+    }
+#else
+    const auto *source = FixedCameraSource::pending;
+    FixedCameraSource::pending = nullptr;
+    const bool eligible = source && !admission.interrupted && source->accepts(*this, rg);
+    if (source && source->dispatch) {
+        admission.dispatch = source->dispatch;
+        if (!eligible) {
+            admission.abortDispatch();
+            return;
+        }
+        admission.source = source;
+        admission.validate = [](const void *token, const NativePipeline &p, const RenderGraph &g, bool resources) noexcept {
+            const auto &owner = *static_cast<const FixedCameraSource *>(token);
+            return owner.accepts(p, g) && (!resources || owner.resourcesReady());
+        };
+    }
+#endif
+#endif
     auto& ppl = *this;
     auto* scratch = &ppl.unsyncPool;
 
@@ -1315,11 +1749,26 @@ void NativePipeline::executeRenderGraph(const RenderGraph& rg) {
         }
     }
 
+#if CC_S3_DIRECT_CLIENT
+    if (eligible && (client.postProcess || client.builtinPass) &&
+        std::find(validPasses.begin(), validPasses.end(), false) != validPasses.end()) return;
+#endif
     // scene culling
     {
         auto& context = ppl.nativeContext;
         auto& sceneCulling = context.sceneCulling;
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (!CameraAdmission::intact(sceneCulling)) return;
+#if CC_S3_DIRECT_CLIENT
+        admission.offered = eligible && !admission.interrupted;
+#else
+        admission.offered = eligible && !admission.interrupted && source->accepts(ppl, rg);
+#endif
+#endif
         sceneCulling.buildRenderQueues(rg, lg, ppl);
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (!CameraAdmission::intact(sceneCulling)) return;
+#endif
         auto& group = ppl.nativeContext.resourceGroups[context.nextFenceValue];
         // notice: we cannot use ranged-for of sceneCulling.renderQueues
         CC_EXPECTS(sceneCulling.numRenderQueues <= sceneCulling.renderQueues.size());
@@ -1343,7 +1792,19 @@ void NativePipeline::executeRenderGraph(const RenderGraph& rg) {
     {
         graph::FilteredGraphView visible{graphView, RenderGraphFilter{&validPasses}};
 
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        if (!CameraAdmission::intact(ppl.nativeContext.sceneCulling)) return;
+#endif
+        // Once entered, the guard submits recorded commands even on early exit.
+#if CC_S3_DIRECT_CLIENT
+        if (client.frame) ClientFlight::outcome = ClientFlight::Outcome::Cleanup;
+        if (eligible) client.flight.recording = true;
+#endif
         CommandSubmitter submit(ppl.device, ppl.getCommandBuffers());
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+        // Command buffer begin may revoke the dispatch. Keep the submitter alive for cleanup.
+        if (!CameraAdmission::intact(ppl.nativeContext.sceneCulling)) return;
+#endif
 
         // upload buffers
         {
@@ -1396,11 +1857,47 @@ void NativePipeline::executeRenderGraph(const RenderGraph& rg) {
             if (rg.holds<RasterPass_>(vertID) ||
                 rg.holds<Compute_>(vertID) ||
                 rg.holds<Copy_>(vertID)) {
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+                // No callback can run inside a closed pass. Recheck before
+                // each valid traversal, including nodes sharing a queue.
+                if (!CameraAdmission::intact(ppl.nativeContext.sceneCulling)) return;
+#endif
+#if CC_S3_DIRECT_CLIENT
+                if (eligible && client.builtinPass) {
+                    const auto& pass = rg.value(RasterPass_{}, vertID);
+                    visitor.mountResources(pass);
+                    if (!CameraAdmission::intact(ppl.nativeContext.sceneCulling) ||
+                        !client.windowAttachments(true)) {
+                        client.result.aborted = true;
+                        return;
+                    }
+                    visitor.mountedWindow = &pass;
+                    // FrameGraphDispatcher resolves attachments by the current pass ID.
+                    ctx.currentInFlightPassID = vertID;
+                    auto& target = fetchOrCreateFramebuffer(ctx, pass, scratch);
+                    if (!target.framebuffer || !target.renderPass ||
+                        !CameraAdmission::intact(ppl.nativeContext.sceneCulling) ||
+                        !client.windowAttachments(true, target.framebuffer.get())) {
+                        client.result.aborted = true;
+                        return;
+                    }
+                }
+#endif
                 graph::depthFirstVisit(visible, vertID, visitor, colors, {}, scratch);
+#if CC_USE_RENDER_INSTANCE_TABLE && (defined(CC_SERVER_MODE) || CC_S3_DIRECT_CLIENT)
+                if (!CameraAdmission::intact(ppl.nativeContext.sceneCulling)) return;
+#endif
             }
         }
     }
 
+#if CC_S3_DIRECT_CLIENT
+    if (client.frame && client.frame->executing() && ClientFlight::outcome != ClientFlight::Outcome::Failed &&
+        (!eligible || !client.result.aborted)) {
+        if (client.frame->windowStored && (!client.frame->needsQuad || client.frame->drewQuad))
+            ClientFlight::outcome = ClientFlight::Outcome::Complete;
+    }
+#endif
     // collect statistics
     collectStatistics(*this, statistics);
 }

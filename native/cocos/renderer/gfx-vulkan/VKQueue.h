@@ -44,6 +44,7 @@ public:
 
 protected:
     friend class CCVKDevice;
+    friend struct VKClientFrame;
 
     void doInit(const QueueInfo &info) override;
     void doDestroy() override;

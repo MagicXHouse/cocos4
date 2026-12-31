@@ -30,6 +30,8 @@
 #include "cocos/renderer/pipeline/custom/LayoutGraphUtils.h"
 #include "cocos/renderer/pipeline/custom/NativeBuiltinUtils.h"
 #include "cocos/renderer/pipeline/custom/NativePipelineTypes.h"
+#include "scene/instance-table/ClientCamera.h"
+#include "ClientGraph.h"
 #include "cocos/renderer/pipeline/custom/NativeRenderGraphUtils.h"
 #include "cocos/renderer/pipeline/custom/NativeUtils.h"
 #include "cocos/renderer/pipeline/custom/RenderGraphTypes.h"
@@ -166,11 +168,24 @@ PipelineCapabilities NativePipeline::getCapabilities() const {
 }
 
 void NativePipeline::beginSetup() {
+#if CC_S3_DIRECT_CLIENT
+    if (auto *frame = ClientCameraFrame::current; frame && !frame->begin(&renderGraph)) return;
+#endif
     renderGraph = RenderGraph(get_allocator());
     builtinCSMs.clear();
 }
 
 void NativePipeline::endSetup() {
+#if CC_S3_DIRECT_CLIENT
+    if (auto *frame = ClientCameraFrame::current) {
+        ClientGraph snapshot;
+        if (!frame->end(&renderGraph, renderGraph.num_vertices()) || !snapshot.collect(*this)) {
+            frame->invalidate();
+            return;
+        }
+        frame->consumerInputs.swap(snapshot.bytes);
+    }
+#endif
 }
 
 bool NativePipeline::getEnableCpuLightCulling() const {
@@ -1356,7 +1371,7 @@ void buildLayoutGraphNodeBuffer(
 }
 
 se::Value buildRPVal;
-void buildRenderPipeline() {
+bool buildRenderPipeline() {
     if (buildRPVal.isUndefined()) {
         auto *global = se::ScriptEngine::getInstance()->getGlobalObject();
         se::Value jsbVal;
@@ -1368,7 +1383,10 @@ void buildRenderPipeline() {
         });
     }
     se::ValueArray args;
-    buildRPVal.toObject()->call(args, nullptr);
+#if CC_S3_DIRECT_CLIENT
+    if (!buildRPVal.isObject() || !buildRPVal.toObject()->isFunction()) return false;
+#endif
+    return buildRPVal.toObject()->call(args, nullptr);
 }
 
 } // namespace
@@ -1556,7 +1574,24 @@ void NativePipeline::render(const ccstd::vector<scene::Camera *> &cameras) {
     std::ignore = cameras;
     const auto *sceneData = pipelineSceneData.get();
     auto *commandBuffer = device->getCommandBuffer();
+#if CC_S3_DIRECT_CLIENT
+    if (ClientCameraFrame::current || scene::instanceTableStartup::clientPaired()) {
+        auto *frame = ClientCameraFrame::current;
+        if (!frame || !frame->start(static_cast<const PipelineRuntime *>(this), &cameras, &renderGraph)) return;
+        // Never cache a public builder across a paired frame. The private
+        // host chooses fresh ordinary work separately from candidate access.
+        buildRPVal.setUndefined();
+        const bool ok = scene::instanceTableStartup::buildClientGraph(frame->publication);
+        if (!frame->finish(ok, renderGraph.num_vertices())) return;
+        executeRenderGraph(renderGraph);
+        return;
+    }
+#endif
+#if CC_S3_DIRECT_CLIENT
+    if (!buildRenderPipeline()) return; // a stopped host cannot replay a stale graph
+#else
     buildRenderPipeline();
+#endif
     executeRenderGraph(renderGraph);
 }
 
